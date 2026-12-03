@@ -3,6 +3,7 @@ package cmd
 import (
 	"os"
 	"fmt"
+	"neric/util"
 	"strings"
 	"path/filepath"
 	"github.com/spf13/cobra"
@@ -28,6 +29,17 @@ var runCmd = &cobra.Command{
 		
 		// Print something
 		fmt.Printf("[neric] Loaded %s (%d bytes)\n", filePath, len(data))
+
+		// TO-DO: QBE stuff
+		ret, err := util.ExecBin();
+
+		if (err!=nil){
+			return fmt.Errorf("Could not create temp folder")
+		}
+
+		fmt.Printf("[neric] SUCCESS retcode %d for neri file %s \n", ret, filePath)
+		
+
 		return nil;
 	},
 }
