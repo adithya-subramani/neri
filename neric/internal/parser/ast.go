@@ -10,12 +10,32 @@ type FunctionDecl struct {
 	IsPub      bool
 	Name       string
 	ReturnType string
-	Body       *ReturnStmt
+	Body       []Stmt
 }
+
+type Stmt interface {
+	stmtNode()
+}
+
+type DeclareStmt struct {
+	Name  string
+	Value Expr
+}
+
+func (*DeclareStmt) stmtNode() {}
+
+type AssignStmt struct {
+	Name  string
+	Value Expr
+}
+
+func (*AssignStmt) stmtNode() {}
 
 type ReturnStmt struct {
 	Value Expr
 }
+
+func (*ReturnStmt) stmtNode() {}
 
 type Expr interface {
 	exprNode()
@@ -26,6 +46,12 @@ type IntLit struct {
 }
 
 func (*IntLit) exprNode() {}
+
+type IdentExpr struct {
+	Name string
+}
+
+func (*IdentExpr) exprNode() {}
 
 type UnaryExpr struct {
 	Op    token.TokenType

@@ -1,3 +1,6 @@
-pub fn main() -> int { 
-    return (10 + 5) * 6 - 9 
+pub fn main() -> int {
+    x := 10
+    y := x * 4 + 2
+    x = y - 12
+    return x + y
 }

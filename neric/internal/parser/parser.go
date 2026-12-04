@@ -44,6 +44,13 @@ func (p *Parser) cur() token.Token {
 	return p.tokens[p.pos]
 }
 
+func (p *Parser) peek() token.Token {
+	if p.pos+1 >= len(p.tokens) {
+		return p.tokens[len(p.tokens)-1]
+	}
+	return p.tokens[p.pos+1]
+}
+
 func (p *Parser) advance() token.Token {
 	tok := p.cur()
 	if p.pos < len(p.tokens)-1 {
@@ -130,17 +137,72 @@ func (p *Parser) parseFunction() (*FunctionDecl, error) {
 		return nil, err
 	}
 
-	retStmt, err := p.parseReturnStmt()
-	if err != nil {
-		return nil, err
+	for p.cur().Type != token.RBrace && p.cur().Type != token.TokenEOF {
+		stmt, err := p.parseStmt()
+		if err != nil {
+			return nil, err
+		}
+		fn.Body = append(fn.Body, stmt)
 	}
-	fn.Body = retStmt
 
 	if _, err := p.expect(token.RBrace); err != nil {
 		return nil, err
 	}
 
 	return fn, nil
+}
+
+func (p *Parser) parseStmt() (Stmt, error) {
+	tok := p.cur()
+	switch tok.Type {
+	case token.KeywordReturn:
+		return p.parseReturnStmt()
+
+	case token.Ident:
+		switch p.peek().Type {
+		case token.OpDeclare:
+			return p.parseDeclareStmt()
+		case token.OpAssign:
+			return p.parseAssignStmt()
+		default:
+			return nil, fmt.Errorf("line %d, col %d: expected ':=' or '=' after identifier %q, got %q",
+				p.peek().Line, p.peek().Col, tok.Literal, p.peek().Literal)
+		}
+
+	default:
+		return nil, fmt.Errorf("line %d, col %d: unexpected token %q (%q) at start of statement",
+			tok.Line, tok.Col, tok.Type, tok.Literal)
+	}
+}
+
+func (p *Parser) parseDeclareStmt() (*DeclareStmt, error) {
+	nameTok, err := p.expect(token.Ident)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := p.expect(token.OpDeclare); err != nil {
+		return nil, err
+	}
+	expr, err := p.parseExpr(precLowest)
+	if err != nil {
+		return nil, err
+	}
+	return &DeclareStmt{Name: nameTok.Literal, Value: expr}, nil
+}
+
+func (p *Parser) parseAssignStmt() (*AssignStmt, error) {
+	nameTok, err := p.expect(token.Ident)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := p.expect(token.OpAssign); err != nil {
+		return nil, err
+	}
+	expr, err := p.parseExpr(precLowest)
+	if err != nil {
+		return nil, err
+	}
+	return &AssignStmt{Name: nameTok.Literal, Value: expr}, nil
 }
 
 func (p *Parser) parseReturnStmt() (*ReturnStmt, error) {
@@ -189,6 +251,10 @@ func (p *Parser) parsePrefix() (Expr, error) {
 				tok.Line, tok.Col, tok.Literal, err)
 		}
 		return &IntLit{Value: val}, nil
+
+	case token.Ident:
+		p.advance()
+		return &IdentExpr{Name: tok.Literal}, nil
 
 	case token.OpSub:
 		p.advance()

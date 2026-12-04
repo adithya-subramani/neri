@@ -14,6 +14,7 @@ import (
 type qbeEmitter struct {
 	sb      strings.Builder
 	tempIdx int
+	locals  map[string]string // Neri variable name -> QBE stack slot name
 }
 
 func (e *qbeEmitter) nextTemp() string {
@@ -26,6 +27,15 @@ func (e *qbeEmitter) emitExpr(expr parser.Expr) (string, error) {
 	switch node := expr.(type) {
 	case *parser.IntLit:
 		return fmt.Sprintf("%d", node.Value), nil
+
+	case *parser.IdentExpr:
+		slot, ok := e.locals[node.Name]
+		if !ok {
+			return "", fmt.Errorf("undefined variable %q", node.Name)
+		}
+		tmp := e.nextTemp()
+		fmt.Fprintf(&e.sb, "\t%s =w loadw %s\n", tmp, slot)
+		return tmp, nil
 
 	case *parser.UnaryExpr:
 		rhs, err := e.emitExpr(node.Right)
@@ -76,6 +86,74 @@ func (e *qbeEmitter) emitExpr(expr parser.Expr) (string, error) {
 	}
 }
 
+func (e *qbeEmitter) emitFunction(fn *parser.FunctionDecl) error {
+	if fn.ReturnType != "int" && fn.ReturnType != "Int" {
+		return fmt.Errorf("unsupported return type %q on function %q", fn.ReturnType, fn.Name)
+	}
+
+	e.tempIdx = 0
+	e.locals = make(map[string]string)
+
+	exportPrefix := ""
+	if fn.IsPub || fn.Name == "main" {
+		exportPrefix = "export "
+	}
+
+	fmt.Fprintf(&e.sb, "%sfunction w $%s() {\n@start\n", exportPrefix, fn.Name)
+
+	hasReturn := false
+	for _, stmt := range fn.Body {
+		switch s := stmt.(type) {
+		case *parser.DeclareStmt:
+			if _, exists := e.locals[s.Name]; exists {
+				return fmt.Errorf("variable %q redeclared in function %q", s.Name, fn.Name)
+			}
+			val, err := e.emitExpr(s.Value)
+			if err != nil {
+				return err
+			}
+			slot := fmt.Sprintf("%%.v_%s", s.Name)
+			e.locals[s.Name] = slot
+			fmt.Fprintf(&e.sb, "\t%s =l alloc4 4\n", slot)
+			fmt.Fprintf(&e.sb, "\tstorew %s, %s\n", val, slot)
+
+		case *parser.AssignStmt:
+			slot, exists := e.locals[s.Name]
+			if !exists {
+				return fmt.Errorf("assignment to undefined variable %q in function %q", s.Name, fn.Name)
+			}
+			val, err := e.emitExpr(s.Value)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(&e.sb, "\tstorew %s, %s\n", val, slot)
+
+		case *parser.ReturnStmt:
+			retOperand, err := e.emitExpr(s.Value)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(&e.sb, "\tret %s\n", retOperand)
+			hasReturn = true
+			break
+
+		default:
+			return fmt.Errorf("unknown statement node %T", stmt)
+		}
+
+		if hasReturn {
+			break
+		}
+	}
+
+	if !hasReturn {
+		return fmt.Errorf("function %q missing return statement", fn.Name)
+	}
+
+	e.sb.WriteString("}\n")
+	return nil
+}
+
 func emitQBE(prog *parser.Program) ([]byte, error) {
 	e := &qbeEmitter{}
 
@@ -84,22 +162,9 @@ func emitQBE(prog *parser.Program) ([]byte, error) {
 		if fn.Name == "main" {
 			hasMain = true
 		}
-
-		if fn.ReturnType != "int" && fn.ReturnType != "Int" {
-			return nil, fmt.Errorf("unsupported return type %q on function %q", fn.ReturnType, fn.Name)
-		}
-
-		exportPrefix := ""
-		if fn.IsPub || fn.Name == "main" {
-			exportPrefix = "export "
-		}
-
-		fmt.Fprintf(&e.sb, "%sfunction w $%s() {\n@start\n", exportPrefix, fn.Name)
-		retOperand, err := e.emitExpr(fn.Body.Value)
-		if err != nil {
+		if err := e.emitFunction(fn); err != nil {
 			return nil, err
 		}
-		fmt.Fprintf(&e.sb, "\tret %s\n}\n", retOperand)
 	}
 
 	if !hasMain {
