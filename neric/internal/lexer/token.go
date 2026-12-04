@@ -1,6 +1,5 @@
 package token
 
-
 type TokenType string
 
 type Token struct {
@@ -12,49 +11,50 @@ type Token struct {
 
 const (
 	// KEYWORDS
-	KeywordFn TokenType = "fn"
+	KeywordFn     TokenType = "fn"
 	KeywordStruct TokenType = "struct"
-	KeywordEnum TokenType = "enum"
+	KeywordEnum   TokenType = "enum"
 
-	KeywordPub TokenType = "pub"
-	KeywordIf TokenType = "if"
+	KeywordPub  TokenType = "pub"
+	KeywordIf   TokenType = "if"
 	KeywordElse TokenType = "else"
 
-	KeywordFor TokenType = "for"
-	KeywordIn TokenType = "in"
+	KeywordFor    TokenType = "for"
+	KeywordIn     TokenType = "in"
 	KeywordReturn TokenType = "return"
 
 	KeywordAnd TokenType = "and"
-	KeywordOr TokenType = "or"
+	KeywordOr  TokenType = "or"
 	KeywordNot TokenType = "not"
 
-	KeywordIs TokenType = "is"
-	KeywordSpawn TokenType = "spawn"
+	KeywordIs     TokenType = "is"
+	KeywordSpawn  TokenType = "spawn"
 	KeywordExtern TokenType = "extern"
 
 	// Identifiers & Literals
-	Ident TokenType = "ident"
-	LiteralInt TokenType = "int"
+	Ident         TokenType = "ident"
+	LiteralInt    TokenType = "int"
 	LiteralString TokenType = "str"
-	LiteralFloat TokenType = "float"
+	LiteralFloat  TokenType = "float"
 
 	// Delimiters, Arrows (ans Operators ?)
 	LParen TokenType = "("
 	RParen TokenType = ")"
 	LBrace TokenType = "{"
 	RBrace TokenType = "}"
-	Arrow TokenType = "->"
+	Arrow  TokenType = "->"
 
-	OpAdd TokenType = "+"
-	OpSub TokenType = "-"
-	OpMul TokenType = "*"
-	OpDiv TokenType = "/"
-	OpMod TokenType = "%"
-	OpAssign TokenType = "="
-	OpEqual TokenType = "=="
+	OpAdd     TokenType = "+"
+	OpSub     TokenType = "-"
+	OpMul     TokenType = "*"
+	OpDiv     TokenType = "/"
+	OpMod     TokenType = "%"
+	OpAssign  TokenType = "="
+	OpDeclare TokenType = ":="
+	OpEqual   TokenType = "=="
 
 	// Special Sentinel
-	TokenEOF TokenType = "eof"
+	TokenEOF     TokenType = "eof"
 	TokenIllegal TokenType = "illegal"
 )
 

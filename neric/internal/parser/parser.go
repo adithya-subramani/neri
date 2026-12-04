@@ -7,6 +7,23 @@ import (
 	token "neric/internal/lexer"
 )
 
+const (
+	precLowest  = 1
+	precEquals  = 2 // ==
+	precSum     = 3 // + -
+	precProduct = 4 // * / %
+	precPrefix  = 5 // -x
+)
+
+var precedences = map[token.TokenType]int{
+	token.OpEqual: precEquals,
+	token.OpAdd:   precSum,
+	token.OpSub:   precSum,
+	token.OpMul:   precProduct,
+	token.OpDiv:   precProduct,
+	token.OpMod:   precProduct,
+}
+
 type Parser struct {
 	tokens []token.Token
 	pos    int
@@ -33,6 +50,13 @@ func (p *Parser) advance() token.Token {
 		p.pos++
 	}
 	return tok
+}
+
+func (p *Parser) curPrecedence() int {
+	if p, ok := precedences[p.cur().Type]; ok {
+		return p
+	}
+	return precLowest
 }
 
 func (p *Parser) expect(expectedType token.TokenType) (token.Token, error) {
@@ -124,16 +148,69 @@ func (p *Parser) parseReturnStmt() (*ReturnStmt, error) {
 		return nil, err
 	}
 
-	valTok, err := p.expect(token.LiteralInt)
+	expr, err := p.parseExpr(precLowest)
 	if err != nil {
 		return nil, err
 	}
 
-	val, err := strconv.Atoi(valTok.Literal)
+	return &ReturnStmt{Value: expr}, nil
+}
+
+func (p *Parser) parseExpr(precedence int) (Expr, error) {
+	left, err := p.parsePrefix()
 	if err != nil {
-		return nil, fmt.Errorf("line %d, col %d: invalid integer %q: %w",
-			valTok.Line, valTok.Col, valTok.Literal, err)
+		return nil, err
 	}
 
-	return &ReturnStmt{Value: val}, nil
+	for p.cur().Type != token.TokenEOF && precedence < p.curPrecedence() {
+		opTok := p.advance()
+		right, err := p.parseExpr(precedences[opTok.Type])
+		if err != nil {
+			return nil, err
+		}
+		left = &BinaryExpr{
+			Left:  left,
+			Op:    opTok.Type,
+			Right: right,
+		}
+	}
+
+	return left, nil
+}
+
+func (p *Parser) parsePrefix() (Expr, error) {
+	tok := p.cur()
+	switch tok.Type {
+	case token.LiteralInt:
+		p.advance()
+		val, err := strconv.Atoi(tok.Literal)
+		if err != nil {
+			return nil, fmt.Errorf("line %d, col %d: invalid integer %q: %w",
+				tok.Line, tok.Col, tok.Literal, err)
+		}
+		return &IntLit{Value: val}, nil
+
+	case token.OpSub:
+		p.advance()
+		right, err := p.parseExpr(precPrefix)
+		if err != nil {
+			return nil, err
+		}
+		return &UnaryExpr{Op: token.OpSub, Right: right}, nil
+
+	case token.LParen:
+		p.advance()
+		expr, err := p.parseExpr(precLowest)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := p.expect(token.RParen); err != nil {
+			return nil, err
+		}
+		return expr, nil
+
+	default:
+		return nil, fmt.Errorf("line %d, col %d: unexpected token %q (%q) in expression",
+			tok.Line, tok.Col, tok.Type, tok.Literal)
+	}
 }

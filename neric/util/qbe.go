@@ -3,6 +3,7 @@ package util
 import (
 	"errors"
 	"fmt"
+	token "neric/internal/lexer"
 	"neric/internal/parser"
 	"os"
 	"os/exec"
@@ -10,12 +11,73 @@ import (
 	"strings"
 )
 
-func CreateTempDir() (string, error) {
-	return os.MkdirTemp("", "neri-*")
+type qbeEmitter struct {
+	sb      strings.Builder
+	tempIdx int
+}
+
+func (e *qbeEmitter) nextTemp() string {
+	name := fmt.Sprintf("%%.t%d", e.tempIdx)
+	e.tempIdx++
+	return name
+}
+
+func (e *qbeEmitter) emitExpr(expr parser.Expr) (string, error) {
+	switch node := expr.(type) {
+	case *parser.IntLit:
+		return fmt.Sprintf("%d", node.Value), nil
+
+	case *parser.UnaryExpr:
+		rhs, err := e.emitExpr(node.Right)
+		if err != nil {
+			return "", err
+		}
+		if node.Op == token.OpSub {
+			tmp := e.nextTemp()
+			fmt.Fprintf(&e.sb, "\t%s =w sub 0, %s\n", tmp, rhs)
+			return tmp, nil
+		}
+		return "", fmt.Errorf("unsupported unary operator %q", node.Op)
+
+	case *parser.BinaryExpr:
+		lhs, err := e.emitExpr(node.Left)
+		if err != nil {
+			return "", err
+		}
+		rhs, err := e.emitExpr(node.Right)
+		if err != nil {
+			return "", err
+		}
+
+		var qbeOp string
+		switch node.Op {
+		case token.OpAdd:
+			qbeOp = "add"
+		case token.OpSub:
+			qbeOp = "sub"
+		case token.OpMul:
+			qbeOp = "mul"
+		case token.OpDiv:
+			qbeOp = "div"
+		case token.OpMod:
+			qbeOp = "rem"
+		case token.OpEqual:
+			qbeOp = "ceqw"
+		default:
+			return "", fmt.Errorf("unsupported binary operator %q", node.Op)
+		}
+
+		tmp := e.nextTemp()
+		fmt.Fprintf(&e.sb, "\t%s =w %s %s, %s\n", tmp, qbeOp, lhs, rhs)
+		return tmp, nil
+
+	default:
+		return "", fmt.Errorf("unknown expression node %T", expr)
+	}
 }
 
 func emitQBE(prog *parser.Program) ([]byte, error) {
-	var sb strings.Builder
+	e := &qbeEmitter{}
 
 	hasMain := false
 	for _, fn := range prog.Functions {
@@ -23,8 +85,6 @@ func emitQBE(prog *parser.Program) ([]byte, error) {
 			hasMain = true
 		}
 
-		// Map Neri return type to QBE ABI type (currently int -> w)
-		qbeRetType := "w"
 		if fn.ReturnType != "int" && fn.ReturnType != "Int" {
 			return nil, fmt.Errorf("unsupported return type %q on function %q", fn.ReturnType, fn.Name)
 		}
@@ -34,15 +94,23 @@ func emitQBE(prog *parser.Program) ([]byte, error) {
 			exportPrefix = "export "
 		}
 
-		fmt.Fprintf(&sb, "%sfunction %s $%s() {\n@start\n\tret %d\n}\n",
-			exportPrefix, qbeRetType, fn.Name, fn.Body.Value)
+		fmt.Fprintf(&e.sb, "%sfunction w $%s() {\n@start\n", exportPrefix, fn.Name)
+		retOperand, err := e.emitExpr(fn.Body.Value)
+		if err != nil {
+			return nil, err
+		}
+		fmt.Fprintf(&e.sb, "\tret %s\n}\n", retOperand)
 	}
 
 	if !hasMain {
 		return nil, fmt.Errorf("missing entry point: no 'main' function defined")
 	}
 
-	return []byte(sb.String()), nil
+	return []byte(e.sb.String()), nil
+}
+
+func CreateTempDir() (string, error) {
+	return os.MkdirTemp("", "neri-*")
 }
 
 func BuildSsaFile(tmpDir string, prog *parser.Program) (string, error) {

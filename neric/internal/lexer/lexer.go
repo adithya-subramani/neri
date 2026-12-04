@@ -104,6 +104,13 @@ func (l *Lexer) NextToken() Token {
 			return Token{Type: TokenIllegal, Literal: lit, Line: startLine, Col: startCol}
 		}
 		return Token{Type: LiteralString, Literal: lit, Line: startLine, Col: startCol}
+	case ':':
+		if l.peekChar() == '=' {
+			l.readChar()
+			tok = Token{Type: OpDeclare, Literal: ":=", Line: startLine, Col: startCol}
+		} else {
+			tok = Token{Type: TokenIllegal, Literal: ":", Line: startLine, Col: startCol}
+		}
 	case 0:
 		tok = Token{Type: TokenEOF, Literal: "", Line: startLine, Col: startCol}
 	default:
