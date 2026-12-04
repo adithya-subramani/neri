@@ -42,6 +42,8 @@ const (
 	RParen TokenType = ")"
 	LBrace TokenType = "{"
 	RBrace TokenType = "}"
+	Comma  TokenType = ","
+	Colon  TokenType = ":"
 	Arrow  TokenType = "->"
 
 	OpAdd     TokenType = "+"

@@ -117,12 +117,12 @@ func (p *Parser) parseFunction() (*FunctionDecl, error) {
 	}
 	fn.Name = nameTok.Literal
 
-	if _, err := p.expect(token.LParen); err != nil {
+	params, err := p.parseParamList()
+	if err != nil {
 		return nil, err
 	}
-	if _, err := p.expect(token.RParen); err != nil {
-		return nil, err
-	}
+	fn.Params = params
+
 	if _, err := p.expect(token.Arrow); err != nil {
 		return nil, err
 	}
@@ -152,6 +152,44 @@ func (p *Parser) parseFunction() (*FunctionDecl, error) {
 	return fn, nil
 }
 
+func (p *Parser) parseParamList() ([]Param, error) {
+	if _, err := p.expect(token.LParen); err != nil {
+		return nil, err
+	}
+
+	var params []Param
+	if p.cur().Type == token.RParen {
+		p.advance()
+		return params, nil
+	}
+
+	for {
+		nameTok, err := p.expect(token.Ident)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := p.expect(token.Colon); err != nil {
+			return nil, err
+		}
+		typeTok, err := p.expect(token.Ident)
+		if err != nil {
+			return nil, err
+		}
+		params = append(params, Param{Name: nameTok.Literal, Type: typeTok.Literal})
+
+		if p.cur().Type == token.Comma {
+			p.advance()
+			continue
+		}
+		break
+	}
+
+	if _, err := p.expect(token.RParen); err != nil {
+		return nil, err
+	}
+	return params, nil
+}
+
 func (p *Parser) parseStmt() (Stmt, error) {
 	tok := p.cur()
 	switch tok.Type {
@@ -164,8 +202,14 @@ func (p *Parser) parseStmt() (Stmt, error) {
 			return p.parseDeclareStmt()
 		case token.OpAssign:
 			return p.parseAssignStmt()
+		case token.LParen:
+			expr, err := p.parseExpr(precLowest)
+			if err != nil {
+				return nil, err
+			}
+			return &ExprStmt{Expr: expr}, nil
 		default:
-			return nil, fmt.Errorf("line %d, col %d: expected ':=' or '=' after identifier %q, got %q",
+			return nil, fmt.Errorf("line %d, col %d: expected ':=', '=', or '(' after identifier %q, got %q",
 				p.peek().Line, p.peek().Col, tok.Literal, p.peek().Literal)
 		}
 
@@ -254,6 +298,9 @@ func (p *Parser) parsePrefix() (Expr, error) {
 
 	case token.Ident:
 		p.advance()
+		if p.cur().Type == token.LParen {
+			return p.parseCallExpr(tok.Literal)
+		}
 		return &IdentExpr{Name: tok.Literal}, nil
 
 	case token.OpSub:
@@ -279,4 +326,35 @@ func (p *Parser) parsePrefix() (Expr, error) {
 		return nil, fmt.Errorf("line %d, col %d: unexpected token %q (%q) in expression",
 			tok.Line, tok.Col, tok.Type, tok.Literal)
 	}
+}
+
+func (p *Parser) parseCallExpr(callee string) (*CallExpr, error) {
+	if _, err := p.expect(token.LParen); err != nil {
+		return nil, err
+	}
+
+	var args []Expr
+	if p.cur().Type == token.RParen {
+		p.advance()
+		return &CallExpr{Callee: callee, Args: args}, nil
+	}
+
+	for {
+		arg, err := p.parseExpr(precLowest)
+		if err != nil {
+			return nil, err
+		}
+		args = append(args, arg)
+
+		if p.cur().Type == token.Comma {
+			p.advance()
+			continue
+		}
+		break
+	}
+
+	if _, err := p.expect(token.RParen); err != nil {
+		return nil, err
+	}
+	return &CallExpr{Callee: callee, Args: args}, nil
 }

@@ -14,13 +14,23 @@ import (
 type qbeEmitter struct {
 	sb      strings.Builder
 	tempIdx int
-	locals  map[string]string // Neri variable name -> QBE stack slot name
+	locals  map[string]string
+	fnSigs  map[string]*parser.FunctionDecl
 }
 
 func (e *qbeEmitter) nextTemp() string {
 	name := fmt.Sprintf("%%.t%d", e.tempIdx)
 	e.tempIdx++
 	return name
+}
+
+func qbeType(neriType string) (string, error) {
+	switch neriType {
+	case "int", "Int":
+		return "w", nil
+	default:
+		return "", fmt.Errorf("unsupported type %q", neriType)
+	}
 }
 
 func (e *qbeEmitter) emitExpr(expr parser.Expr) (string, error) {
@@ -35,6 +45,39 @@ func (e *qbeEmitter) emitExpr(expr parser.Expr) (string, error) {
 		}
 		tmp := e.nextTemp()
 		fmt.Fprintf(&e.sb, "\t%s =w loadw %s\n", tmp, slot)
+		return tmp, nil
+
+	case *parser.CallExpr:
+		sig, ok := e.fnSigs[node.Callee]
+		if !ok {
+			return "", fmt.Errorf("call to undefined function %q", node.Callee)
+		}
+		if len(node.Args) != len(sig.Params) {
+			return "", fmt.Errorf("function %q expects %d arguments, got %d",
+				node.Callee, len(sig.Params), len(node.Args))
+		}
+
+		var qbeArgs []string
+		for i, argExpr := range node.Args {
+			argVal, err := e.emitExpr(argExpr)
+			if err != nil {
+				return "", err
+			}
+			argType, err := qbeType(sig.Params[i].Type)
+			if err != nil {
+				return "", err
+			}
+			qbeArgs = append(qbeArgs, fmt.Sprintf("%s %s", argType, argVal))
+		}
+
+		retType, err := qbeType(sig.ReturnType)
+		if err != nil {
+			return "", err
+		}
+
+		tmp := e.nextTemp()
+		fmt.Fprintf(&e.sb, "\t%s =%s call $%s(%s)\n",
+			tmp, retType, node.Callee, strings.Join(qbeArgs, ", "))
 		return tmp, nil
 
 	case *parser.UnaryExpr:
@@ -87,19 +130,41 @@ func (e *qbeEmitter) emitExpr(expr parser.Expr) (string, error) {
 }
 
 func (e *qbeEmitter) emitFunction(fn *parser.FunctionDecl) error {
-	if fn.ReturnType != "int" && fn.ReturnType != "Int" {
-		return fmt.Errorf("unsupported return type %q on function %q", fn.ReturnType, fn.Name)
+	retType, err := qbeType(fn.ReturnType)
+	if err != nil {
+		return fmt.Errorf("function %q: %w", fn.Name, err)
 	}
 
 	e.tempIdx = 0
 	e.locals = make(map[string]string)
+
+	var qbeParams []string
+	for _, param := range fn.Params {
+		pType, err := qbeType(param.Type)
+		if err != nil {
+			return fmt.Errorf("function %q param %q: %w", fn.Name, param.Name, err)
+		}
+		qbeParams = append(qbeParams, fmt.Sprintf("%s %%.p_%s", pType, param.Name))
+	}
 
 	exportPrefix := ""
 	if fn.IsPub || fn.Name == "main" {
 		exportPrefix = "export "
 	}
 
-	fmt.Fprintf(&e.sb, "%sfunction w $%s() {\n@start\n", exportPrefix, fn.Name)
+	fmt.Fprintf(&e.sb, "%sfunction %s $%s(%s) {\n@start\n",
+		exportPrefix, retType, fn.Name, strings.Join(qbeParams, ", "))
+
+	// Spill incoming parameters into local stack slots so they can be read/reassigned like local vars
+	for _, param := range fn.Params {
+		if _, exists := e.locals[param.Name]; exists {
+			return fmt.Errorf("duplicate parameter %q in function %q", param.Name, fn.Name)
+		}
+		slot := fmt.Sprintf("%%.v_%s", param.Name)
+		e.locals[param.Name] = slot
+		fmt.Fprintf(&e.sb, "\t%s =l alloc4 4\n", slot)
+		fmt.Fprintf(&e.sb, "\tstorew %%.p_%s, %s\n", param.Name, slot)
+	}
 
 	hasReturn := false
 	for _, stmt := range fn.Body {
@@ -128,6 +193,11 @@ func (e *qbeEmitter) emitFunction(fn *parser.FunctionDecl) error {
 			}
 			fmt.Fprintf(&e.sb, "\tstorew %s, %s\n", val, slot)
 
+		case *parser.ExprStmt:
+			if _, err := e.emitExpr(s.Expr); err != nil {
+				return err
+			}
+
 		case *parser.ReturnStmt:
 			retOperand, err := e.emitExpr(s.Value)
 			if err != nil {
@@ -135,7 +205,6 @@ func (e *qbeEmitter) emitFunction(fn *parser.FunctionDecl) error {
 			}
 			fmt.Fprintf(&e.sb, "\tret %s\n", retOperand)
 			hasReturn = true
-			break
 
 		default:
 			return fmt.Errorf("unknown statement node %T", stmt)
@@ -150,25 +219,34 @@ func (e *qbeEmitter) emitFunction(fn *parser.FunctionDecl) error {
 		return fmt.Errorf("function %q missing return statement", fn.Name)
 	}
 
-	e.sb.WriteString("}\n")
+	e.sb.WriteString("}\n\n")
 	return nil
 }
 
 func emitQBE(prog *parser.Program) ([]byte, error) {
-	e := &qbeEmitter{}
+	e := &qbeEmitter{
+		fnSigs: make(map[string]*parser.FunctionDecl),
+	}
 
 	hasMain := false
 	for _, fn := range prog.Functions {
+		if _, dup := e.fnSigs[fn.Name]; dup {
+			return nil, fmt.Errorf("duplicate function definition %q", fn.Name)
+		}
+		e.fnSigs[fn.Name] = fn
 		if fn.Name == "main" {
 			hasMain = true
-		}
-		if err := e.emitFunction(fn); err != nil {
-			return nil, err
 		}
 	}
 
 	if !hasMain {
 		return nil, fmt.Errorf("missing entry point: no 'main' function defined")
+	}
+
+	for _, fn := range prog.Functions {
+		if err := e.emitFunction(fn); err != nil {
+			return nil, err
+		}
 	}
 
 	return []byte(e.sb.String()), nil

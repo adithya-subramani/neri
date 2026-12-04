@@ -1,6 +1,8 @@
 pub fn main() -> int {
-    x := 10
-    y := x * 4 + 2
-    x = y - 12
-    return x + y
+    base := 10
+    return compute(base, 5)
+}
+
+fn compute(a: int, b: int) -> int {
+    return (a + b) * 4 - 3
 }

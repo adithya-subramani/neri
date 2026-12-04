@@ -6,9 +6,15 @@ type Program struct {
 	Functions []*FunctionDecl
 }
 
+type Param struct {
+	Name string
+	Type string
+}
+
 type FunctionDecl struct {
 	IsPub      bool
 	Name       string
+	Params     []Param
 	ReturnType string
 	Body       []Stmt
 }
@@ -37,6 +43,12 @@ type ReturnStmt struct {
 
 func (*ReturnStmt) stmtNode() {}
 
+type ExprStmt struct {
+	Expr Expr
+}
+
+func (*ExprStmt) stmtNode() {}
+
 type Expr interface {
 	exprNode()
 }
@@ -52,6 +64,13 @@ type IdentExpr struct {
 }
 
 func (*IdentExpr) exprNode() {}
+
+type CallExpr struct {
+	Callee string
+	Args   []Expr
+}
+
+func (*CallExpr) exprNode() {}
 
 type UnaryExpr struct {
 	Op    token.TokenType
