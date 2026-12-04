@@ -12,15 +12,22 @@ import (
 )
 
 type qbeEmitter struct {
-	sb      strings.Builder
-	tempIdx int
-	locals  map[string]string
-	fnSigs  map[string]*parser.FunctionDecl
+	sb       strings.Builder
+	tempIdx  int
+	labelIdx int
+	locals   map[string]string
+	fnSigs   map[string]*parser.FunctionDecl
 }
 
 func (e *qbeEmitter) nextTemp() string {
 	name := fmt.Sprintf("%%.t%d", e.tempIdx)
 	e.tempIdx++
+	return name
+}
+
+func (e *qbeEmitter) nextLabel(prefix string) string {
+	name := fmt.Sprintf("@%s_%d", prefix, e.labelIdx)
+	e.labelIdx++
 	return name
 }
 
@@ -116,6 +123,16 @@ func (e *qbeEmitter) emitExpr(expr parser.Expr) (string, error) {
 			qbeOp = "rem"
 		case token.OpEqual:
 			qbeOp = "ceqw"
+		case token.OpNotEqual:
+			qbeOp = "cnew"
+		case token.OpLT:
+			qbeOp = "csltw"
+		case token.OpLTE:
+			qbeOp = "cslew"
+		case token.OpGT:
+			qbeOp = "csgtw"
+		case token.OpGTE:
+			qbeOp = "csgew"
 		default:
 			return "", fmt.Errorf("unsupported binary operator %q", node.Op)
 		}
@@ -129,6 +146,105 @@ func (e *qbeEmitter) emitExpr(expr parser.Expr) (string, error) {
 	}
 }
 
+// emitBlock emits a slice of statements and reports whether control terminated via ret.
+func (e *qbeEmitter) emitBlock(fnName string, stmts []parser.Stmt) (bool, error) {
+	for _, stmt := range stmts {
+		switch s := stmt.(type) {
+		case *parser.DeclareStmt:
+			if _, exists := e.locals[s.Name]; exists {
+				return false, fmt.Errorf("variable %q redeclared in function %q", s.Name, fnName)
+			}
+			val, err := e.emitExpr(s.Value)
+			if err != nil {
+				return false, err
+			}
+			slot := fmt.Sprintf("%%.v_%s", s.Name)
+			e.locals[s.Name] = slot
+			fmt.Fprintf(&e.sb, "\t%s =l alloc4 4\n", slot)
+			fmt.Fprintf(&e.sb, "\tstorew %s, %s\n", val, slot)
+
+		case *parser.AssignStmt:
+			slot, exists := e.locals[s.Name]
+			if !exists {
+				return false, fmt.Errorf("assignment to undefined variable %q in function %q", s.Name, fnName)
+			}
+			val, err := e.emitExpr(s.Value)
+			if err != nil {
+				return false, err
+			}
+			fmt.Fprintf(&e.sb, "\tstorew %s, %s\n", val, slot)
+
+		case *parser.IfStmt:
+			condVal, err := e.emitExpr(s.Cond)
+			if err != nil {
+				return false, err
+			}
+
+			thenLbl := e.nextLabel("then")
+			mergeLbl := e.nextLabel("merge")
+
+			if len(s.Else) == 0 {
+				fmt.Fprintf(&e.sb, "\tjnz %s, %s, %s\n", condVal, thenLbl, mergeLbl)
+				fmt.Fprintf(&e.sb, "%s\n", thenLbl)
+				thenRet, err := e.emitBlock(fnName, s.Then)
+				if err != nil {
+					return false, err
+				}
+				if !thenRet {
+					fmt.Fprintf(&e.sb, "\tjmp %s\n", mergeLbl)
+				}
+				fmt.Fprintf(&e.sb, "%s\n", mergeLbl)
+			} else {
+				elseLbl := e.nextLabel("else")
+				fmt.Fprintf(&e.sb, "\tjnz %s, %s, %s\n", condVal, thenLbl, elseLbl)
+
+				fmt.Fprintf(&e.sb, "%s\n", thenLbl)
+				thenRet, err := e.emitBlock(fnName, s.Then)
+				if err != nil {
+					return false, err
+				}
+				if !thenRet {
+					fmt.Fprintf(&e.sb, "\tjmp %s\n", mergeLbl)
+				}
+
+				fmt.Fprintf(&e.sb, "%s\n", elseLbl)
+				elseRet, err := e.emitBlock(fnName, s.Else)
+				if err != nil {
+					return false, err
+				}
+				if !elseRet {
+					fmt.Fprintf(&e.sb, "\tjmp %s\n", mergeLbl)
+				}
+
+				// Only emit @merge if at least one branch can fall through to it
+				if !thenRet || !elseRet {
+					fmt.Fprintf(&e.sb, "%s\n", mergeLbl)
+				} else {
+					return true, nil
+				}
+			}
+
+		case *parser.ExprStmt:
+			if _, err := e.emitExpr(s.Expr); err != nil {
+				return false, err
+			}
+
+		case *parser.ReturnStmt:
+			retOperand, err := e.emitExpr(s.Value)
+			if err != nil {
+				return false, err
+			}
+			fmt.Fprintf(&e.sb, "\tret %s\n", retOperand)
+			return true, nil
+
+		default:
+			return false, fmt.Errorf("unknown statement node %T", stmt)
+		}
+	}
+
+	return false, nil
+}
+
 func (e *qbeEmitter) emitFunction(fn *parser.FunctionDecl) error {
 	retType, err := qbeType(fn.ReturnType)
 	if err != nil {
@@ -136,6 +252,7 @@ func (e *qbeEmitter) emitFunction(fn *parser.FunctionDecl) error {
 	}
 
 	e.tempIdx = 0
+	e.labelIdx = 0
 	e.locals = make(map[string]string)
 
 	var qbeParams []string
@@ -155,7 +272,6 @@ func (e *qbeEmitter) emitFunction(fn *parser.FunctionDecl) error {
 	fmt.Fprintf(&e.sb, "%sfunction %s $%s(%s) {\n@start\n",
 		exportPrefix, retType, fn.Name, strings.Join(qbeParams, ", "))
 
-	// Spill incoming parameters into local stack slots so they can be read/reassigned like local vars
 	for _, param := range fn.Params {
 		if _, exists := e.locals[param.Name]; exists {
 			return fmt.Errorf("duplicate parameter %q in function %q", param.Name, fn.Name)
@@ -166,57 +282,12 @@ func (e *qbeEmitter) emitFunction(fn *parser.FunctionDecl) error {
 		fmt.Fprintf(&e.sb, "\tstorew %%.p_%s, %s\n", param.Name, slot)
 	}
 
-	hasReturn := false
-	for _, stmt := range fn.Body {
-		switch s := stmt.(type) {
-		case *parser.DeclareStmt:
-			if _, exists := e.locals[s.Name]; exists {
-				return fmt.Errorf("variable %q redeclared in function %q", s.Name, fn.Name)
-			}
-			val, err := e.emitExpr(s.Value)
-			if err != nil {
-				return err
-			}
-			slot := fmt.Sprintf("%%.v_%s", s.Name)
-			e.locals[s.Name] = slot
-			fmt.Fprintf(&e.sb, "\t%s =l alloc4 4\n", slot)
-			fmt.Fprintf(&e.sb, "\tstorew %s, %s\n", val, slot)
-
-		case *parser.AssignStmt:
-			slot, exists := e.locals[s.Name]
-			if !exists {
-				return fmt.Errorf("assignment to undefined variable %q in function %q", s.Name, fn.Name)
-			}
-			val, err := e.emitExpr(s.Value)
-			if err != nil {
-				return err
-			}
-			fmt.Fprintf(&e.sb, "\tstorew %s, %s\n", val, slot)
-
-		case *parser.ExprStmt:
-			if _, err := e.emitExpr(s.Expr); err != nil {
-				return err
-			}
-
-		case *parser.ReturnStmt:
-			retOperand, err := e.emitExpr(s.Value)
-			if err != nil {
-				return err
-			}
-			fmt.Fprintf(&e.sb, "\tret %s\n", retOperand)
-			hasReturn = true
-
-		default:
-			return fmt.Errorf("unknown statement node %T", stmt)
-		}
-
-		if hasReturn {
-			break
-		}
+	terminated, err := e.emitBlock(fn.Name, fn.Body)
+	if err != nil {
+		return err
 	}
-
-	if !hasReturn {
-		return fmt.Errorf("function %q missing return statement", fn.Name)
+	if !terminated {
+		return fmt.Errorf("function %q missing return statement on all paths", fn.Name)
 	}
 
 	e.sb.WriteString("}\n\n")

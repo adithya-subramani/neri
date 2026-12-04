@@ -1,8 +1,10 @@
 pub fn main() -> int {
-    base := 10
-    return compute(base, 5)
+    return fib(10)
 }
 
-fn compute(a: int, b: int) -> int {
-    return (a + b) * 4 - 3
+fn fib(n: int) -> int {
+    if n <= 1 {
+        return n
+    }
+    return fib(n - 1) + fib(n - 2)
 }

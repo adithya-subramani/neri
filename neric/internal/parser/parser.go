@@ -9,19 +9,25 @@ import (
 
 const (
 	precLowest  = 1
-	precEquals  = 2 // ==
-	precSum     = 3 // + -
-	precProduct = 4 // * / %
-	precPrefix  = 5 // -x
+	precEquals  = 2 // == !=
+	precCompare = 3 // < <= > >=
+	precSum     = 4 // + -
+	precProduct = 5 // * / %
+	precPrefix  = 6 // -x
 )
 
 var precedences = map[token.TokenType]int{
-	token.OpEqual: precEquals,
-	token.OpAdd:   precSum,
-	token.OpSub:   precSum,
-	token.OpMul:   precProduct,
-	token.OpDiv:   precProduct,
-	token.OpMod:   precProduct,
+	token.OpEqual:    precEquals,
+	token.OpNotEqual: precEquals,
+	token.OpLT:       precCompare,
+	token.OpLTE:      precCompare,
+	token.OpGT:       precCompare,
+	token.OpGTE:      precCompare,
+	token.OpAdd:      precSum,
+	token.OpSub:      precSum,
+	token.OpMul:      precProduct,
+	token.OpDiv:      precProduct,
+	token.OpMod:      precProduct,
 }
 
 type Parser struct {
@@ -133,23 +139,33 @@ func (p *Parser) parseFunction() (*FunctionDecl, error) {
 	}
 	fn.ReturnType = retTypeTok.Literal
 
+	body, err := p.parseBlock()
+	if err != nil {
+		return nil, err
+	}
+	fn.Body = body
+
+	return fn, nil
+}
+
+func (p *Parser) parseBlock() ([]Stmt, error) {
 	if _, err := p.expect(token.LBrace); err != nil {
 		return nil, err
 	}
 
+	var stmts []Stmt
 	for p.cur().Type != token.RBrace && p.cur().Type != token.TokenEOF {
 		stmt, err := p.parseStmt()
 		if err != nil {
 			return nil, err
 		}
-		fn.Body = append(fn.Body, stmt)
+		stmts = append(stmts, stmt)
 	}
 
 	if _, err := p.expect(token.RBrace); err != nil {
 		return nil, err
 	}
-
-	return fn, nil
+	return stmts, nil
 }
 
 func (p *Parser) parseParamList() ([]Param, error) {
@@ -193,6 +209,9 @@ func (p *Parser) parseParamList() ([]Param, error) {
 func (p *Parser) parseStmt() (Stmt, error) {
 	tok := p.cur()
 	switch tok.Type {
+	case token.KeywordIf:
+		return p.parseIfStmt()
+
 	case token.KeywordReturn:
 		return p.parseReturnStmt()
 
@@ -217,6 +236,41 @@ func (p *Parser) parseStmt() (Stmt, error) {
 		return nil, fmt.Errorf("line %d, col %d: unexpected token %q (%q) at start of statement",
 			tok.Line, tok.Col, tok.Type, tok.Literal)
 	}
+}
+
+func (p *Parser) parseIfStmt() (*IfStmt, error) {
+	if _, err := p.expect(token.KeywordIf); err != nil {
+		return nil, err
+	}
+
+	cond, err := p.parseExpr(precLowest)
+	if err != nil {
+		return nil, err
+	}
+
+	thenStmts, err := p.parseBlock()
+	if err != nil {
+		return nil, err
+	}
+
+	var elseStmts []Stmt
+	if p.cur().Type == token.KeywordElse {
+		p.advance()
+		if p.cur().Type == token.KeywordIf {
+			nestedIf, err := p.parseIfStmt()
+			if err != nil {
+				return nil, err
+			}
+			elseStmts = []Stmt{nestedIf}
+		} else {
+			elseStmts, err = p.parseBlock()
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	return &IfStmt{Cond: cond, Then: thenStmts, Else: elseStmts}, nil
 }
 
 func (p *Parser) parseDeclareStmt() (*DeclareStmt, error) {

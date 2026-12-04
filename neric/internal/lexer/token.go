@@ -53,7 +53,12 @@ const (
 	OpMod     TokenType = "%"
 	OpAssign  TokenType = "="
 	OpDeclare TokenType = ":="
-	OpEqual   TokenType = "=="
+	OpEqual    TokenType = "=="
+	OpNotEqual TokenType = "!="
+	OpLT       TokenType = "<"
+	OpLTE      TokenType = "<="
+	OpGT       TokenType = ">"
+	OpGTE      TokenType = ">="
 
 	// Special Sentinel
 	TokenEOF     TokenType = "eof"

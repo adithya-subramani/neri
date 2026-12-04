@@ -113,6 +113,27 @@ func (l *Lexer) NextToken() Token {
 		} else {
 			tok = Token{Type: Colon, Literal: ":", Line: startLine, Col: startCol}
 		}
+	case '!':
+		if l.peekChar() == '=' {
+			l.readChar()
+			tok = Token{Type: OpNotEqual, Literal: "!=", Line: startLine, Col: startCol}
+		} else {
+			tok = Token{Type: TokenIllegal, Literal: "!", Line: startLine, Col: startCol}
+		}
+	case '<':
+		if l.peekChar() == '=' {
+			l.readChar()
+			tok = Token{Type: OpLTE, Literal: "<=", Line: startLine, Col: startCol}
+		} else {
+			tok = Token{Type: OpLT, Literal: "<", Line: startLine, Col: startCol}
+		}
+	case '>':
+		if l.peekChar() == '=' {
+			l.readChar()
+			tok = Token{Type: OpGTE, Literal: ">=", Line: startLine, Col: startCol}
+		} else {
+			tok = Token{Type: OpGT, Literal: ">", Line: startLine, Col: startCol}
+		}
 	case 0:
 		tok = Token{Type: TokenEOF, Literal: "", Line: startLine, Col: startCol}
 	default:

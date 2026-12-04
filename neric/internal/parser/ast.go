@@ -37,6 +37,14 @@ type AssignStmt struct {
 
 func (*AssignStmt) stmtNode() {}
 
+type IfStmt struct {
+	Cond Expr
+	Then []Stmt
+	Else []Stmt // nil if there is no else branch
+}
+
+func (*IfStmt) stmtNode() {}
+
 type ReturnStmt struct {
 	Value Expr
 }
