@@ -15,17 +15,35 @@ type functionSig struct {
 type Checker struct {
 	source   string
 	structs  map[string]*parser.StructDecl
+	enums    map[string]*parser.EnumDecl
+	variants map[string]enumVariant
 	function map[string]functionSig
+	ifFlows  map[*parser.IfStmt]ifFlow
 	scopes   []map[string]string
 	retType  string
+}
+
+type ifFlow struct {
+	thenTerminates bool
+	elseTerminates bool
+}
+
+type enumVariant struct {
+	enumName string
+	index    int
+	decl     parser.EnumVariant
 }
 
 func Check(prog *parser.Program, source string) error {
 	c := &Checker{
 		source: source, structs: make(map[string]*parser.StructDecl),
-		function: make(map[string]functionSig),
+		enums: make(map[string]*parser.EnumDecl), variants: make(map[string]enumVariant),
+		function: make(map[string]functionSig), ifFlows: make(map[*parser.IfStmt]ifFlow),
 	}
 	if err := c.declareStructs(prog); err != nil {
+		return err
+	}
+	if err := c.declareEnums(prog); err != nil {
 		return err
 	}
 	if err := validateLayouts(prog.Structs, source); err != nil {
@@ -39,10 +57,16 @@ func Check(prog *parser.Program, source string) error {
 		if !c.validType(retType) {
 			return c.error(ext.NodePos, "unknown return type %q", ext.ReturnType)
 		}
+		if _, ok := c.enums[retType]; ok {
+			return c.error(ext.NodePos, "extern functions cannot return enum type %q", retType)
+		}
 		for _, param := range ext.Params {
 			paramType := normalizeType(param.Type)
 			if !c.validType(paramType) || paramType == "void" {
 				return c.error(param.NodePos, "invalid parameter type %q", param.Type)
+			}
+			if _, ok := c.enums[paramType]; ok {
+				return c.error(param.NodePos, "extern functions cannot accept enum type %q", paramType)
 			}
 		}
 		c.function[ext.Name] = functionSig{params: ext.Params, returnType: retType, variadic: ext.IsVariadic}
@@ -88,6 +112,44 @@ func (c *Checker) declareStructs(prog *parser.Program) error {
 	return nil
 }
 
+func (c *Checker) declareEnums(prog *parser.Program) error {
+	for _, decl := range prog.Enums {
+		if _, exists := c.structs[decl.Name]; exists {
+			return c.error(decl.NodePos, "type %q is already declared as a struct", decl.Name)
+		}
+		if _, exists := c.enums[decl.Name]; exists {
+			return c.error(decl.NodePos, "duplicate enum %q", decl.Name)
+		}
+		if len(decl.Variants) == 0 {
+			return c.error(decl.NodePos, "enum %q must have at least one variant", decl.Name)
+		}
+		c.enums[decl.Name] = decl
+	}
+	for _, decl := range prog.Enums {
+		seen := make(map[string]bool)
+		for index, variant := range decl.Variants {
+			if seen[variant.Name] {
+				return c.error(variant.NodePos, "duplicate variant %q in enum %q", variant.Name, decl.Name)
+			}
+			seen[variant.Name] = true
+			if variant.PayloadType != "" {
+				payloadType := normalizeType(variant.PayloadType)
+				if !c.validType(payloadType) || payloadType == "void" {
+					return c.error(variant.NodePos, "invalid payload type %q for variant %q", variant.PayloadType, variant.Name)
+				}
+				if _, isEnum := c.enums[payloadType]; isEnum {
+					return c.error(variant.NodePos, "enum payloads cannot contain enum type %q yet", payloadType)
+				}
+			}
+			if previous, exists := c.variants[variant.Name]; exists {
+				return c.error(variant.NodePos, "variant %q is ambiguous between enums %q and %q", variant.Name, previous.enumName, decl.Name)
+			}
+			c.variants[variant.Name] = enumVariant{enumName: decl.Name, index: index, decl: variant}
+		}
+	}
+	return nil
+}
+
 func normalizeType(t string) string {
 	switch t {
 	case "int", "Int":
@@ -108,6 +170,10 @@ func (c *Checker) validType(t string) bool {
 		return true
 	}
 	_, ok := c.structs[t]
+	if ok {
+		return true
+	}
+	_, ok = c.enums[t]
 	return ok
 }
 
@@ -142,8 +208,15 @@ func (c *Checker) checkFunction(fn *parser.FunctionDecl) error {
 }
 
 func (c *Checker) checkBlock(stmts []parser.Stmt) (bool, error) {
+	return c.checkBlockWithBinding(stmts, "", "")
+}
+
+func (c *Checker) checkBlockWithBinding(stmts []parser.Stmt, bindingName, bindingType string) (bool, error) {
 	c.scopes = append(c.scopes, make(map[string]string))
 	defer func() { c.scopes = c.scopes[:len(c.scopes)-1] }()
+	if bindingName != "" {
+		c.scopes[len(c.scopes)-1][bindingName] = bindingType
+	}
 	terminated := false
 	for _, stmt := range stmts {
 		if terminated {
@@ -192,7 +265,11 @@ func (c *Checker) checkBlock(stmts []parser.Stmt) (bool, error) {
 			if cond != "bool" {
 				return false, c.error(s.NodePos, "if condition must be bool, got %q", cond)
 			}
-			thenTerminates, err := c.checkBlock(s.Then)
+			bindingName, bindingType := "", ""
+			if s.Pattern != nil && s.Pattern.Binding != "" {
+				bindingName, bindingType = s.Pattern.Binding, s.Pattern.PayloadType
+			}
+			thenTerminates, err := c.checkBlockWithBinding(s.Then, bindingName, bindingType)
 			if err != nil {
 				return false, err
 			}
@@ -203,7 +280,11 @@ func (c *Checker) checkBlock(stmts []parser.Stmt) (bool, error) {
 					return false, err
 				}
 			}
+			c.ifFlows[s] = ifFlow{thenTerminates: thenTerminates, elseTerminates: elseTerminates}
 			terminated = thenTerminates && elseTerminates
+			if s.Pattern != nil && c.patternChainExhaustive(s) && c.patternChainTerminates(s) {
+				terminated = true
+			}
 		case *parser.ForStmt:
 			if s.Cond != nil {
 				cond, err := c.checkExpr(s.Cond)
@@ -236,6 +317,22 @@ func (c *Checker) checkBlock(stmts []parser.Stmt) (bool, error) {
 			if _, err := c.checkExpr(s.Expr); err != nil {
 				return false, err
 			}
+		case *parser.SpawnStmt:
+			resultType, err := c.checkExpr(s.Call)
+			if err != nil {
+				return false, err
+			}
+			if sig := c.function[s.Call.Callee]; sig.variadic {
+				return false, c.error(s.NodePos, "spawn does not support variadic function %q", s.Call.Callee)
+			}
+			if resultType != "void" {
+				return false, c.error(s.NodePos, "spawned function must return void, got %q", resultType)
+			}
+			for _, arg := range s.Call.Args {
+				if _, ok := c.enums[resolvedExprType(arg)]; ok {
+					return false, c.error(argPos(arg), "spawn does not yet support enum arguments")
+				}
+			}
 		default:
 			return false, c.error(parser.NodePos{}, "unknown statement node %T", stmt)
 		}
@@ -250,6 +347,69 @@ func (c *Checker) lookup(name string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+func (c *Checker) patternChainExhaustive(root *parser.IfStmt) bool {
+	if root.Pattern == nil {
+		return false
+	}
+	enumType := root.Pattern.EnumType
+	target, ok := root.Pattern.Target.(*parser.IdentExpr)
+	if !ok {
+		return false
+	}
+	covered := make(map[string]bool)
+	current := root
+	for {
+		if current.Pattern == nil || current.Pattern.EnumType != enumType {
+			return false
+		}
+		currentTarget, ok := current.Pattern.Target.(*parser.IdentExpr)
+		if !ok || currentTarget.Name != target.Name {
+			return false
+		}
+		covered[current.Pattern.Variant] = true
+		if len(current.Else) == 0 {
+			break
+		}
+		if len(current.Else) == 1 {
+			if nested, ok := current.Else[0].(*parser.IfStmt); ok && nested.Pattern != nil {
+				current = nested
+				continue
+			}
+		}
+		return true
+	}
+	decl := c.enums[enumType]
+	if decl == nil || len(covered) != len(decl.Variants) {
+		return false
+	}
+	for _, variant := range decl.Variants {
+		if !covered[variant.Name] {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *Checker) patternChainTerminates(root *parser.IfStmt) bool {
+	current := root
+	for {
+		flow, ok := c.ifFlows[current]
+		if !ok || !flow.thenTerminates {
+			return false
+		}
+		if len(current.Else) == 0 {
+			return true
+		}
+		if len(current.Else) == 1 {
+			if nested, ok := current.Else[0].(*parser.IfStmt); ok && nested.Pattern != nil {
+				current = nested
+				continue
+			}
+		}
+		return flow.elseTerminates
+	}
 }
 
 func (c *Checker) checkExpr(expr parser.Expr) (string, error) {
@@ -273,6 +433,8 @@ func (c *Checker) checkExpr(expr parser.Expr) (string, error) {
 			node.ResolvedType = t
 		case *parser.StructLiteralExpr:
 			node.ResolvedType = t
+		case *parser.EnumIsExpr:
+			node.ResolvedType = t
 		}
 		return t, nil
 	}
@@ -292,7 +454,27 @@ func (c *Checker) checkExpr(expr parser.Expr) (string, error) {
 	case *parser.CallExpr:
 		sig, ok := c.function[node.Callee]
 		if !ok {
-			return "", c.error(node.NodePos, "call to undefined function %q", node.Callee)
+			variant, isVariant := c.variants[node.Callee]
+			if !isVariant {
+				return "", c.error(node.NodePos, "call to undefined function or enum variant %q", node.Callee)
+			}
+			wantArgs := 0
+			if variant.decl.PayloadType != "" {
+				wantArgs = 1
+			}
+			if len(node.Args) != wantArgs {
+				return "", c.error(node.NodePos, "variant %q called with %d arguments; expected %d", node.Callee, len(node.Args), wantArgs)
+			}
+			if wantArgs == 1 {
+				actual, err := c.checkExpr(node.Args[0])
+				if err != nil {
+					return "", err
+				}
+				if actual != normalizeType(variant.decl.PayloadType) {
+					return "", c.error(argPos(node.Args[0]), "variant %q expects payload %q, got %q", node.Callee, normalizeType(variant.decl.PayloadType), actual)
+				}
+			}
+			return set(variant.enumName)
 		}
 		if (!sig.variadic && len(node.Args) != len(sig.params)) || (sig.variadic && len(node.Args) < len(sig.params)) {
 			return "", c.error(node.NodePos, "function %q called with %d arguments; expected %d%s",
@@ -406,6 +588,34 @@ func (c *Checker) checkExpr(expr parser.Expr) (string, error) {
 			}
 		}
 		return set(node.TypeName)
+	case *parser.EnumIsExpr:
+		if _, ok := node.Target.(*parser.IdentExpr); !ok {
+			return "", c.error(node.NodePos, "is pattern target must be an enum variable")
+		}
+		enumType, err := c.checkExpr(node.Target)
+		if err != nil {
+			return "", err
+		}
+		decl, ok := c.enums[enumType]
+		if !ok {
+			return "", c.error(node.NodePos, "is pattern requires an enum value, got %q", enumType)
+		}
+		var variant *parser.EnumVariant
+		for i := range decl.Variants {
+			if decl.Variants[i].Name == node.Variant {
+				variant = &decl.Variants[i]
+				break
+			}
+		}
+		if variant == nil {
+			return "", c.error(node.NodePos, "enum %q has no variant %q", enumType, node.Variant)
+		}
+		if (variant.PayloadType == "") != (node.Binding == "") {
+			return "", c.error(node.NodePos, "pattern for %q must %s bind its payload", node.Variant, map[bool]string{true: "not", false: ""}[variant.PayloadType == ""])
+		}
+		node.EnumType = enumType
+		node.PayloadType = normalizeType(variant.PayloadType)
+		return set("bool")
 	default:
 		return "", c.error(parser.NodePos{}, "unknown expression node %T", expr)
 	}
@@ -443,4 +653,28 @@ func argPos(expr parser.Expr) parser.NodePos {
 		return n.NodePos
 	}
 	return parser.NodePos{}
+}
+
+func resolvedExprType(expr parser.Expr) string {
+	switch node := expr.(type) {
+	case *parser.IntLit:
+		return node.ResolvedType
+	case *parser.BoolLit:
+		return node.ResolvedType
+	case *parser.StringLit:
+		return node.ResolvedType
+	case *parser.IdentExpr:
+		return node.ResolvedType
+	case *parser.CallExpr:
+		return node.ResolvedType
+	case *parser.UnaryExpr:
+		return node.ResolvedType
+	case *parser.BinaryExpr:
+		return node.ResolvedType
+	case *parser.FieldAccessExpr:
+		return node.ResolvedType
+	case *parser.StructLiteralExpr:
+		return node.ResolvedType
+	}
+	return ""
 }

@@ -20,23 +20,45 @@ type fnSig struct {
 }
 
 type localVar struct {
-	slot    string
-	qbeType string
+	slot       string
+	qbeType    string
+	structType string
+	enumType   string
+	refCounted bool
+}
+
+type localScope struct {
+	vars       map[string]localVar
+	structVars []string
+	enumVars   []string
+}
+
+type enumLayout struct {
+	size          int64
+	payloadOffset int64
 }
 
 type qbeEmitter struct {
-	dataSB   strings.Builder
-	codeSB   strings.Builder
-	tempIdx  int
-	labelIdx int
-	loopIdx  int
-	scIdx    int
-	strIdx   int
-	varIdx   int
-	scopes   []map[string]localVar
-	fnSigs   map[string]fnSig
-	structs  map[string]*parser.StructDecl
-	layouts  map[string]sema.StructLayout
+	dataSB        strings.Builder
+	codeSB        strings.Builder
+	spawnWrappers strings.Builder
+	tempIdx       int
+	labelIdx      int
+	loopIdx       int
+	scIdx         int
+	strIdx        int
+	varIdx        int
+	spawnIdx      int
+	scopes        []localScope
+	fnSigs        map[string]fnSig
+	structs       map[string]*parser.StructDecl
+	enums         map[string]*parser.EnumDecl
+	variants      map[string]string
+	layouts       map[string]sema.StructLayout
+	enumLayouts   map[string]enumLayout
+	enumMatchPtrs map[*parser.EnumIsExpr]string
+	enumRetSlot   string
+	enumRetType   string
 }
 
 func (e *qbeEmitter) nextTemp() string {
@@ -53,19 +75,407 @@ func (e *qbeEmitter) nextLabel(prefix string) string {
 
 func (e *qbeEmitter) lookupLocal(name string) (localVar, bool) {
 	for i := len(e.scopes) - 1; i >= 0; i-- {
-		if lv, ok := e.scopes[i][name]; ok {
+		if lv, ok := e.scopes[i].vars[name]; ok {
 			return lv, true
 		}
 	}
 	return localVar{}, false
 }
 
+func (e *qbeEmitter) findLocal(name string) (localVar, int, bool) {
+	for i := len(e.scopes) - 1; i >= 0; i-- {
+		if lv, ok := e.scopes[i].vars[name]; ok {
+			return lv, i, true
+		}
+	}
+	return localVar{}, -1, false
+}
+
 func (e *qbeEmitter) pushScope() {
-	e.scopes = append(e.scopes, make(map[string]localVar))
+	e.scopes = append(e.scopes, localScope{vars: make(map[string]localVar)})
 }
 
 func (e *qbeEmitter) popScope() {
 	e.scopes = e.scopes[:len(e.scopes)-1]
+}
+
+func (e *qbeEmitter) isHeapStructExpr(expr parser.Expr) bool {
+	switch node := expr.(type) {
+	case *parser.IdentExpr:
+		lv, ok := e.lookupLocal(node.Name)
+		return ok && lv.structType != "" && lv.refCounted
+	case *parser.StructLiteralExpr, *parser.CallExpr:
+		return e.isStructType(resolvedType(expr))
+	default:
+		return false
+	}
+}
+
+func (e *qbeEmitter) isTemporaryStructExpr(expr parser.Expr) bool {
+	switch expr.(type) {
+	case *parser.StructLiteralExpr, *parser.CallExpr:
+		return e.isStructType(resolvedType(expr))
+	default:
+		return false
+	}
+}
+
+func (e *qbeEmitter) isTemporaryEnumExpr(expr parser.Expr) bool {
+	call, ok := expr.(*parser.CallExpr)
+	return ok && e.isEnumType(call.ResolvedType)
+}
+
+func (e *qbeEmitter) emitRetain(ptr string) {
+	fmt.Fprintf(&e.codeSB, "\tcall $neri_retain(l %s)\n", ptr)
+}
+
+func (e *qbeEmitter) emitRelease(ptr string) {
+	fmt.Fprintf(&e.codeSB, "\tcall $neri_release(l %s)\n", ptr)
+}
+
+func (e *qbeEmitter) emitReleaseScope(scopeIndex int, exceptName string) error {
+	scope := e.scopes[scopeIndex]
+	for i := len(scope.structVars) - 1; i >= 0; i-- {
+		name := scope.structVars[i]
+		lv := scope.vars[name]
+		if name == exceptName || !lv.refCounted {
+			continue
+		}
+		ptr := e.nextTemp()
+		fmt.Fprintf(&e.codeSB, "\t%s =l loadl %s\n", ptr, lv.slot)
+		e.emitRelease(ptr)
+	}
+	for i := len(scope.enumVars) - 1; i >= 0; i-- {
+		name := scope.enumVars[i]
+		if name == exceptName {
+			continue
+		}
+		lv := scope.vars[name]
+		if err := e.emitEnumDrop(lv.slot, lv.enumType); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (e *qbeEmitter) emitReleaseAll(exceptScope int, exceptName string) error {
+	for i := len(e.scopes) - 1; i >= 0; i-- {
+		name := ""
+		if i == exceptScope {
+			name = exceptName
+		}
+		if err := e.emitReleaseScope(i, name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (e *qbeEmitter) emitStructCopy(src, typ string) (string, error) {
+	layout, ok := e.layouts[typ]
+	if !ok {
+		return "", fmt.Errorf("missing layout for struct %q", typ)
+	}
+	copyPtr := e.nextTemp()
+	fmt.Fprintf(&e.codeSB, "\t%s =l call $neri_alloc(l %d)\n", copyPtr, layout.Size)
+	if err := e.copyStruct(copyPtr, src, typ); err != nil {
+		return "", err
+	}
+	return copyPtr, nil
+}
+
+func rootLocalIdent(expr parser.Expr) (*parser.IdentExpr, bool) {
+	switch node := expr.(type) {
+	case *parser.IdentExpr:
+		return node, true
+	case *parser.FieldAccessExpr:
+		return rootLocalIdent(node.Target)
+	default:
+		return nil, false
+	}
+}
+
+func (e *qbeEmitter) emitEnsureUnique(target parser.Expr) error {
+	ident, ok := rootLocalIdent(target)
+	if !ok {
+		return nil
+	}
+	lv, _, ok := e.findLocal(ident.Name)
+	if !ok || !lv.refCounted {
+		return nil
+	}
+	layout, ok := e.layouts[lv.structType]
+	if !ok {
+		return fmt.Errorf("missing layout for struct %q", lv.structType)
+	}
+	ptr := e.nextTemp()
+	fmt.Fprintf(&e.codeSB, "\t%s =l loadl %s\n", ptr, lv.slot)
+	unique := e.nextTemp()
+	fmt.Fprintf(&e.codeSB, "\t%s =l call $neri_make_unique(l %s, l %d)\n", unique, ptr, layout.Size)
+	fmt.Fprintf(&e.codeSB, "\tstorel %s, %s\n", unique, lv.slot)
+	return nil
+}
+
+func (e *qbeEmitter) isEnumType(t string) bool {
+	_, ok := e.enums[t]
+	return ok
+}
+
+func (e *qbeEmitter) layoutEnums() error {
+	for name, decl := range e.enums {
+		maxPayloadSize := int64(0)
+		for _, variant := range decl.Variants {
+			var size int64
+			switch variant.PayloadType {
+			case "":
+			case "int", "Int", "bool", "Bool":
+				size = 4
+			case "str", "Str":
+				size = 8
+			default:
+				layout, ok := e.layouts[variant.PayloadType]
+				if !ok {
+					return fmt.Errorf("missing layout for enum payload %q", variant.PayloadType)
+				}
+				size = layout.Size
+			}
+			if size > maxPayloadSize {
+				maxPayloadSize = size
+			}
+		}
+		const payloadOffset = int64(8)
+		size := payloadOffset + maxPayloadSize
+		if size%8 != 0 {
+			size += 8 - size%8
+		}
+		e.enumLayouts[name] = enumLayout{size: size, payloadOffset: payloadOffset}
+	}
+	return nil
+}
+
+func (e *qbeEmitter) enumVariantIndex(enumType, variantName string) (int, parser.EnumVariant, bool) {
+	decl, ok := e.enums[enumType]
+	if !ok {
+		return 0, parser.EnumVariant{}, false
+	}
+	for index, variant := range decl.Variants {
+		if variant.Name == variantName {
+			return index, variant, true
+		}
+	}
+	return 0, parser.EnumVariant{}, false
+}
+
+func (e *qbeEmitter) emitEnumConstruct(node *parser.CallExpr) (string, string, error) {
+	enumType := e.variants[node.Callee]
+	index, variant, ok := e.enumVariantIndex(enumType, node.Callee)
+	if !ok {
+		return "", "", fmt.Errorf("internal error: missing enum variant %q", node.Callee)
+	}
+	layout := e.enumLayouts[enumType]
+	ptr := e.nextTemp()
+	fmt.Fprintf(&e.codeSB, "\t%s =l alloc8 %d\n", ptr, layout.size)
+	tagAddr := e.fieldAddress(ptr, 0)
+	fmt.Fprintf(&e.codeSB, "\tstorew %d, %s\n", index, tagAddr)
+	if variant.PayloadType != "" {
+		value, _, err := e.emitExpr(node.Args[0])
+		if err != nil {
+			return "", "", err
+		}
+		if e.isStructType(variant.PayloadType) {
+			if e.isHeapStructExpr(node.Args[0]) {
+				if _, isIdent := node.Args[0].(*parser.IdentExpr); isIdent {
+					e.emitRetain(value)
+				}
+			} else {
+				value, err = e.emitStructCopy(value, variant.PayloadType)
+				if err != nil {
+					return "", "", err
+				}
+			}
+		}
+		payloadAddr := e.fieldAddress(ptr, layout.payloadOffset)
+		if err := e.storeAt(payloadAddr, value, variant.PayloadType); err != nil {
+			return "", "", err
+		}
+	}
+	return ptr, "l", nil
+}
+
+func (e *qbeEmitter) emitSpawn(stmt *parser.SpawnStmt) error {
+	sig, ok := e.fnSigs[stmt.Call.Callee]
+	if !ok {
+		return fmt.Errorf("internal error: missing spawned function %q", stmt.Call.Callee)
+	}
+	if sig.isVariadic {
+		return fmt.Errorf("spawn does not support variadic function %q", stmt.Call.Callee)
+	}
+	var capture string
+	if len(stmt.Call.Args) > 0 {
+		capture = e.nextTemp()
+		fmt.Fprintf(&e.codeSB, "\t%s =l call $neri_alloc(l %d)\n", capture, len(stmt.Call.Args)*8)
+	}
+	argTypes := make([]string, len(stmt.Call.Args))
+	for i, arg := range stmt.Call.Args {
+		typ := resolvedType(arg)
+		if e.isEnumType(typ) {
+			return fmt.Errorf("spawn does not yet support enum arguments")
+		}
+		value, _, err := e.emitExpr(arg)
+		if err != nil {
+			return err
+		}
+		if e.isStructType(typ) {
+			if e.isHeapStructExpr(arg) {
+				if _, isIdent := arg.(*parser.IdentExpr); isIdent {
+					e.emitRetain(value)
+				}
+			} else {
+				value, err = e.emitStructCopy(value, typ)
+				if err != nil {
+					return err
+				}
+			}
+		}
+		argTypes[i], err = qbeType(typ)
+		if err != nil {
+			return err
+		}
+		addr := e.fieldAddress(capture, int64(i*8))
+		if err := e.storeAt(addr, value, typ); err != nil {
+			return err
+		}
+	}
+
+	wrapperName := fmt.Sprintf("neri_spawn_task_%d", e.spawnIdx)
+	e.spawnIdx++
+	fmt.Fprintf(&e.spawnWrappers, "function $%s(l %%.capture) {\n@start\n", wrapperName)
+	var callArgs []string
+	for i, typ := range argTypes {
+		addr := fmt.Sprintf("%%.arg_addr_%d", i)
+		value := fmt.Sprintf("%%.arg_%d", i)
+		fmt.Fprintf(&e.spawnWrappers, "\t%s =l add %%.capture, %d\n", addr, i*8)
+		load := "loadw"
+		if typ == "l" {
+			load = "loadl"
+		}
+		fmt.Fprintf(&e.spawnWrappers, "\t%s =%s %s %s\n", value, typ, load, addr)
+		if e.isStructType(resolvedType(stmt.Call.Args[i])) {
+			fmt.Fprintf(&e.spawnWrappers, "\tcall $neri_retain(l %s)\n", value)
+		}
+		callArgs = append(callArgs, fmt.Sprintf("%s %s", typ, value))
+	}
+	fmt.Fprintf(&e.spawnWrappers, "\tcall $%s(%s)\n", stmt.Call.Callee, strings.Join(callArgs, ", "))
+	for i := range argTypes {
+		if e.isStructType(resolvedType(stmt.Call.Args[i])) {
+			fmt.Fprintf(&e.spawnWrappers, "\tcall $neri_release(l %%.arg_%d)\n", i)
+		}
+	}
+	if capture != "" {
+		e.spawnWrappers.WriteString("\tcall $neri_release(l %.capture)\n")
+	}
+	e.spawnWrappers.WriteString("\tret\n}\n\n")
+
+	functionPointer := e.nextTemp()
+	fmt.Fprintf(&e.codeSB, "\t%s =l copy $%s\n", functionPointer, wrapperName)
+	captureArg := capture
+	if captureArg == "" {
+		captureArg = "0"
+	}
+	fmt.Fprintf(&e.codeSB, "\tcall $neri_spawn(l %s, l %s)\n", functionPointer, captureArg)
+	return nil
+}
+
+func (e *qbeEmitter) emitEnumIs(node *parser.EnumIsExpr) (string, string, error) {
+	target, _, err := e.emitExpr(node.Target)
+	if err != nil {
+		return "", "", err
+	}
+	index, _, ok := e.enumVariantIndex(node.EnumType, node.Variant)
+	if !ok {
+		return "", "", fmt.Errorf("internal error: missing enum pattern %q.%s", node.EnumType, node.Variant)
+	}
+	tagAddr := e.fieldAddress(target, 0)
+	tag := e.nextTemp()
+	fmt.Fprintf(&e.codeSB, "\t%s =w loadw %s\n", tag, tagAddr)
+	match := e.nextTemp()
+	fmt.Fprintf(&e.codeSB, "\t%s =w ceqw %s, %d\n", match, tag, index)
+	e.enumMatchPtrs[node] = target
+	return match, "w", nil
+}
+
+func (e *qbeEmitter) emitEnumCopy(dst, src, typ string) error {
+	layout, ok := e.enumLayouts[typ]
+	if !ok {
+		return fmt.Errorf("missing layout for enum %q", typ)
+	}
+	srcTagAddr := e.fieldAddress(src, 0)
+	tag := e.nextTemp()
+	fmt.Fprintf(&e.codeSB, "\t%s =w loadw %s\n", tag, srcTagAddr)
+	dstTagAddr := e.fieldAddress(dst, 0)
+	fmt.Fprintf(&e.codeSB, "\tstorew %s, %s\n", tag, dstTagAddr)
+	end := e.nextLabel("enum_copy_end")
+	for index, variant := range e.enums[typ].Variants {
+		body := e.nextLabel("enum_copy_variant")
+		next := e.nextLabel("enum_copy_next")
+		match := e.nextTemp()
+		fmt.Fprintf(&e.codeSB, "\t%s =w ceqw %s, %d\n\tjnz %s, %s, %s\n%s\n", match, tag, index, match, body, next, body)
+		if variant.PayloadType != "" {
+			srcAddr := e.fieldAddress(src, layout.payloadOffset)
+			dstAddr := e.fieldAddress(dst, layout.payloadOffset)
+			qtype, err := qbeType(variant.PayloadType)
+			if err != nil {
+				return err
+			}
+			load := "loadw"
+			if qtype == "l" {
+				load = "loadl"
+			}
+			value := e.nextTemp()
+			fmt.Fprintf(&e.codeSB, "\t%s =%s %s %s\n", value, qtype, load, srcAddr)
+			fmt.Fprintf(&e.codeSB, "\tstore%s %s, %s\n", qtype, value, dstAddr)
+			if e.isStructType(variant.PayloadType) {
+				e.emitRetain(value)
+			}
+		}
+		fmt.Fprintf(&e.codeSB, "\tjmp %s\n%s\n", end, next)
+	}
+	fmt.Fprintf(&e.codeSB, "%s\n", end)
+	return nil
+}
+
+func (e *qbeEmitter) emitEnumDrop(ptr, typ string) error {
+	layout, ok := e.enumLayouts[typ]
+	if !ok {
+		return fmt.Errorf("missing layout for enum %q", typ)
+	}
+	hasOwnedPayload := false
+	for _, variant := range e.enums[typ].Variants {
+		hasOwnedPayload = hasOwnedPayload || e.isStructType(variant.PayloadType)
+	}
+	if !hasOwnedPayload {
+		return nil
+	}
+	tagAddr := e.fieldAddress(ptr, 0)
+	tag := e.nextTemp()
+	fmt.Fprintf(&e.codeSB, "\t%s =w loadw %s\n", tag, tagAddr)
+	end := e.nextLabel("enum_drop_end")
+	for index, variant := range e.enums[typ].Variants {
+		if !e.isStructType(variant.PayloadType) {
+			continue
+		}
+		body := e.nextLabel("enum_drop_variant")
+		next := e.nextLabel("enum_drop_next")
+		match := e.nextTemp()
+		fmt.Fprintf(&e.codeSB, "\t%s =w ceqw %s, %d\n\tjnz %s, %s, %s\n%s\n", match, tag, index, match, body, next, body)
+		payloadAddr := e.fieldAddress(ptr, layout.payloadOffset)
+		payload := e.nextTemp()
+		fmt.Fprintf(&e.codeSB, "\t%s =l loadl %s\n", payload, payloadAddr)
+		e.emitRelease(payload)
+		fmt.Fprintf(&e.codeSB, "\tjmp %s\n%s\n", end, next)
+	}
+	fmt.Fprintf(&e.codeSB, "%s\n", end)
+	return nil
 }
 
 func (e *qbeEmitter) internString(val string) string {
@@ -116,6 +526,9 @@ func (e *qbeEmitter) emitExpr(expr parser.Expr) (string, string, error) {
 		if !ok {
 			return "", "", fmt.Errorf("internal error: semantic checker did not resolve variable %q", node.Name)
 		}
+		if lv.enumType != "" {
+			return lv.slot, "l", nil
+		}
 		tmp := e.nextTemp()
 		loadOp := "loadw"
 		if lv.qbeType == "l" {
@@ -144,6 +557,9 @@ func (e *qbeEmitter) emitExpr(expr parser.Expr) (string, string, error) {
 		fmt.Fprintf(&e.codeSB, "\t%s =%s %s %s\n", tmp, qtype, load, addr)
 		return tmp, qtype, nil
 
+	case *parser.EnumIsExpr:
+		return e.emitEnumIs(node)
+
 	case *parser.StructLiteralExpr:
 		layout, ok := e.layouts[node.TypeName]
 		if !ok {
@@ -166,6 +582,9 @@ func (e *qbeEmitter) emitExpr(expr parser.Expr) (string, string, error) {
 				if err := e.copyStruct(addr, value, field.Type); err != nil {
 					return "", "", err
 				}
+				if e.isTemporaryStructExpr(values[field.Name]) {
+					e.emitRelease(value)
+				}
 			} else if err := e.storeAt(addr, value, field.Type); err != nil {
 				return "", "", err
 			}
@@ -173,12 +592,19 @@ func (e *qbeEmitter) emitExpr(expr parser.Expr) (string, string, error) {
 		return ptr, "l", nil
 
 	case *parser.CallExpr:
+		if _, isVariant := e.variants[node.Callee]; isVariant {
+			return e.emitEnumConstruct(node)
+		}
 		sig, ok := e.fnSigs[node.Callee]
 		if !ok {
 			return "", "", fmt.Errorf("internal error: semantic checker did not resolve function %q", node.Callee)
 		}
 
 		var qbeArgs []string
+		var temporaryEnumArgs []struct {
+			value string
+			typ   string
+		}
 		for i, argExpr := range node.Args {
 			if sig.isVariadic && i == len(sig.params) {
 				qbeArgs = append(qbeArgs, "...")
@@ -194,7 +620,38 @@ func (e *qbeEmitter) emitExpr(expr parser.Expr) (string, string, error) {
 					return "", "", err
 				}
 			}
+			if e.isStructType(resolvedType(argExpr)) {
+				if e.isHeapStructExpr(argExpr) {
+					if _, isIdent := argExpr.(*parser.IdentExpr); isIdent {
+						e.emitRetain(argVal)
+					}
+				} else {
+					argVal, err = e.emitStructCopy(argVal, resolvedType(argExpr))
+					if err != nil {
+						return "", "", err
+					}
+				}
+			}
+			if e.isEnumType(resolvedType(argExpr)) && e.isTemporaryEnumExpr(argExpr) {
+				temporaryEnumArgs = append(temporaryEnumArgs, struct {
+					value string
+					typ   string
+				}{value: argVal, typ: resolvedType(argExpr)})
+			}
 			qbeArgs = append(qbeArgs, fmt.Sprintf("%s %s", argType, argVal))
+		}
+
+		if e.isEnumType(sig.returnType) {
+			result := e.nextTemp()
+			fmt.Fprintf(&e.codeSB, "\t%s =l alloc8 %d\n", result, e.enumLayouts[sig.returnType].size)
+			qbeArgs = append([]string{fmt.Sprintf("l %s", result)}, qbeArgs...)
+			fmt.Fprintf(&e.codeSB, "\tcall $%s(%s)\n", node.Callee, strings.Join(qbeArgs, ", "))
+			for _, temporary := range temporaryEnumArgs {
+				if err := e.emitEnumDrop(temporary.value, temporary.typ); err != nil {
+					return "", "", err
+				}
+			}
+			return result, "l", nil
 		}
 
 		retType, err := qbeType(sig.returnType)
@@ -203,10 +660,20 @@ func (e *qbeEmitter) emitExpr(expr parser.Expr) (string, string, error) {
 		}
 		if retType == "" {
 			fmt.Fprintf(&e.codeSB, "\tcall $%s(%s)\n", node.Callee, strings.Join(qbeArgs, ", "))
+			for _, temporary := range temporaryEnumArgs {
+				if err := e.emitEnumDrop(temporary.value, temporary.typ); err != nil {
+					return "", "", err
+				}
+			}
 			return "", "", nil
 		}
 		tmp := e.nextTemp()
 		fmt.Fprintf(&e.codeSB, "\t%s =%s call $%s(%s)\n", tmp, retType, node.Callee, strings.Join(qbeArgs, ", "))
+		for _, temporary := range temporaryEnumArgs {
+			if err := e.emitEnumDrop(temporary.value, temporary.typ); err != nil {
+				return "", "", err
+			}
+		}
 		return tmp, retType, nil
 
 	case *parser.UnaryExpr:
@@ -363,6 +830,8 @@ func resolvedType(expr parser.Expr) string {
 		return node.ResolvedType
 	case *parser.StructLiteralExpr:
 		return node.ResolvedType
+	case *parser.EnumIsExpr:
+		return node.ResolvedType
 	}
 	return ""
 }
@@ -413,23 +882,106 @@ func (e *qbeEmitter) copyStruct(dst, src, typ string) error {
 }
 
 func (e *qbeEmitter) emitBlock(fnName string, stmts []parser.Stmt) (bool, error) {
+	return e.emitBlockWithPattern(fnName, stmts, nil)
+}
+
+func (e *qbeEmitter) emitBlockWithPattern(fnName string, stmts []parser.Stmt, pattern *parser.EnumIsExpr) (bool, error) {
 	e.pushScope()
+	scopeIndex := len(e.scopes) - 1
 	defer e.popScope()
-	return e.emitStatements(fnName, stmts)
+	if pattern != nil && pattern.Binding != "" {
+		ptr, ok := e.enumMatchPtrs[pattern]
+		if !ok {
+			return false, fmt.Errorf("internal error: missing enum pointer for pattern %q", pattern.Variant)
+		}
+		layout := e.enumLayouts[pattern.EnumType]
+		payloadAddr := e.fieldAddress(ptr, layout.payloadOffset)
+		qtype, err := qbeType(pattern.PayloadType)
+		if err != nil {
+			return false, err
+		}
+		load := "loadw"
+		if qtype == "l" {
+			load = "loadl"
+		}
+		value := e.nextTemp()
+		fmt.Fprintf(&e.codeSB, "\t%s =%s %s %s\n", value, qtype, load, payloadAddr)
+		slot := fmt.Sprintf("%%.v%d", e.varIdx)
+		e.varIdx++
+		if e.isStructType(pattern.PayloadType) {
+			e.emitRetain(value)
+			fmt.Fprintf(&e.codeSB, "\t%s =l alloc8 8\n\tstorel %s, %s\n", slot, value, slot)
+			e.scopes[scopeIndex].vars[pattern.Binding] = localVar{slot: slot, qbeType: "l", structType: pattern.PayloadType, refCounted: true}
+			e.scopes[scopeIndex].structVars = append(e.scopes[scopeIndex].structVars, pattern.Binding)
+		} else {
+			allocOp, storeOp := "alloc4", "storew"
+			if qtype == "l" {
+				allocOp, storeOp = "alloc8", "storel"
+			}
+			fmt.Fprintf(&e.codeSB, "\t%s =l %s %d\n\t%s %s, %s\n", slot, allocOp, map[bool]int{true: 8, false: 4}[qtype == "l"], storeOp, value, slot)
+			e.scopes[scopeIndex].vars[pattern.Binding] = localVar{slot: slot, qbeType: qtype}
+		}
+	}
+	terminated, err := e.emitStatements(fnName, stmts)
+	if err != nil {
+		return false, err
+	}
+	if !terminated {
+		if err := e.emitReleaseScope(scopeIndex, ""); err != nil {
+			return false, err
+		}
+	}
+	return terminated, nil
 }
 
 func (e *qbeEmitter) emitStatements(fnName string, stmts []parser.Stmt) (bool, error) {
 	for _, stmt := range stmts {
 		switch s := stmt.(type) {
 		case *parser.DeclareStmt:
-			scope := e.scopes[len(e.scopes)-1]
+			scopeIndex := len(e.scopes) - 1
+			scope := &e.scopes[scopeIndex]
 			val, valType, err := e.emitExpr(s.Value)
 			if err != nil {
 				return false, err
 			}
+			if e.isEnumType(s.ResolvedType) {
+				slot := fmt.Sprintf("%%.v%d", e.varIdx)
+				e.varIdx++
+				layout := e.enumLayouts[s.ResolvedType]
+				fmt.Fprintf(&e.codeSB, "\t%s =l alloc8 %d\n", slot, layout.size)
+				if err := e.emitEnumCopy(slot, val, s.ResolvedType); err != nil {
+					return false, err
+				}
+				if e.isTemporaryEnumExpr(s.Value) {
+					if err := e.emitEnumDrop(val, s.ResolvedType); err != nil {
+						return false, err
+					}
+				}
+				scope.vars[s.Name] = localVar{slot: slot, qbeType: "l", enumType: s.ResolvedType}
+				scope.enumVars = append(scope.enumVars, s.Name)
+				continue
+			}
+			structType := ""
+			if e.isStructType(s.ResolvedType) {
+				structType = s.ResolvedType
+				if e.isHeapStructExpr(s.Value) {
+					if _, isIdent := s.Value.(*parser.IdentExpr); isIdent {
+						e.emitRetain(val)
+					}
+				} else {
+					val, err = e.emitStructCopy(val, structType)
+					if err != nil {
+						return false, err
+					}
+				}
+			}
 			slot := fmt.Sprintf("%%.v%d", e.varIdx)
 			e.varIdx++
-			scope[s.Name] = localVar{slot: slot, qbeType: valType}
+			lv := localVar{slot: slot, qbeType: valType, structType: structType, refCounted: structType != ""}
+			scope.vars[s.Name] = lv
+			if structType != "" {
+				scope.structVars = append(scope.structVars, s.Name)
+			}
 			if valType == "l" {
 				fmt.Fprintf(&e.codeSB, "\t%s =l alloc8 8\n", slot)
 				fmt.Fprintf(&e.codeSB, "\tstorel %s, %s\n", val, slot)
@@ -445,17 +997,24 @@ func (e *qbeEmitter) emitStatements(fnName string, stmts []parser.Stmt) (bool, e
 			}
 			targetType := resolvedType(target)
 			var addr string
+			localScopeIndex := -1
+			var targetLocal localVar
 			if field, ok := target.(*parser.FieldAccessExpr); ok {
+				if err := e.emitEnsureUnique(field); err != nil {
+					return false, err
+				}
 				var err error
 				addr, targetType, err = e.emitFieldAddress(field)
 				if err != nil {
 					return false, err
 				}
 			} else if ident, ok := target.(*parser.IdentExpr); ok {
-				lv, exists := e.lookupLocal(ident.Name)
+				lv, scopeIndex, exists := e.findLocal(ident.Name)
 				if !exists {
 					return false, fmt.Errorf("internal error: semantic checker did not resolve variable %q", ident.Name)
 				}
+				targetLocal = lv
+				localScopeIndex = scopeIndex
 				addr = lv.slot
 				targetType = ident.ResolvedType
 				if targetType == "" {
@@ -498,11 +1057,55 @@ func (e *qbeEmitter) emitStatements(fnName string, stmts []parser.Stmt) (bool, e
 					return false, err
 				}
 			}
-			if e.isStructType(targetType) {
-				if _, isLocal := target.(*parser.IdentExpr); isLocal {
-					fmt.Fprintf(&e.codeSB, "\tstorel %s, %s\n", val, addr)
-				} else if err := e.copyStruct(addr, val, targetType); err != nil {
+			if e.isEnumType(targetType) {
+				ident, ok := target.(*parser.IdentExpr)
+				if !ok {
+					return false, fmt.Errorf("enum values can only be assigned to local variables")
+				}
+				if source, ok := s.Value.(*parser.IdentExpr); ok && source.Name == ident.Name {
+					continue
+				}
+				if err := e.emitEnumDrop(addr, targetType); err != nil {
 					return false, err
+				}
+				if err := e.emitEnumCopy(addr, val, targetType); err != nil {
+					return false, err
+				}
+				if e.isTemporaryEnumExpr(s.Value) {
+					if err := e.emitEnumDrop(val, targetType); err != nil {
+						return false, err
+					}
+				}
+				continue
+			}
+			if e.isStructType(targetType) {
+				if ident, isLocal := target.(*parser.IdentExpr); isLocal {
+					newRefCounted := true
+					if e.isHeapStructExpr(s.Value) {
+						if _, isIdent := s.Value.(*parser.IdentExpr); isIdent {
+							e.emitRetain(val)
+						}
+					} else {
+						val, err = e.emitStructCopy(val, targetType)
+						if err != nil {
+							return false, err
+						}
+					}
+					if targetLocal.refCounted {
+						oldPtr := e.nextTemp()
+						fmt.Fprintf(&e.codeSB, "\t%s =l loadl %s\n", oldPtr, addr)
+						e.emitRelease(oldPtr)
+					}
+					fmt.Fprintf(&e.codeSB, "\tstorel %s, %s\n", val, addr)
+					targetLocal.refCounted = newRefCounted
+					e.scopes[localScopeIndex].vars[ident.Name] = targetLocal
+				} else {
+					if err := e.copyStruct(addr, val, targetType); err != nil {
+						return false, err
+					}
+					if e.isTemporaryStructExpr(s.Value) {
+						e.emitRelease(val)
+					}
 				}
 			} else if err := e.storeAt(addr, val, targetType); err != nil {
 				return false, err
@@ -520,7 +1123,7 @@ func (e *qbeEmitter) emitStatements(fnName string, stmts []parser.Stmt) (bool, e
 			if len(s.Else) == 0 {
 				fmt.Fprintf(&e.codeSB, "\tjnz %s, %s, %s\n", condVal, thenLbl, mergeLbl)
 				fmt.Fprintf(&e.codeSB, "%s\n", thenLbl)
-				thenRet, err := e.emitBlock(fnName, s.Then)
+				thenRet, err := e.emitBlockWithPattern(fnName, s.Then, s.Pattern)
 				if err != nil {
 					return false, err
 				}
@@ -533,7 +1136,7 @@ func (e *qbeEmitter) emitStatements(fnName string, stmts []parser.Stmt) (bool, e
 				fmt.Fprintf(&e.codeSB, "\tjnz %s, %s, %s\n", condVal, thenLbl, elseLbl)
 
 				fmt.Fprintf(&e.codeSB, "%s\n", thenLbl)
-				thenRet, err := e.emitBlock(fnName, s.Then)
+				thenRet, err := e.emitBlockWithPattern(fnName, s.Then, s.Pattern)
 				if err != nil {
 					return false, err
 				}
@@ -592,13 +1195,50 @@ func (e *qbeEmitter) emitStatements(fnName string, stmts []parser.Stmt) (bool, e
 			if _, _, err := e.emitExpr(s.Expr); err != nil {
 				return false, err
 			}
+		case *parser.SpawnStmt:
+			if err := e.emitSpawn(s); err != nil {
+				return false, err
+			}
 
 		case *parser.ReturnStmt:
 			if s.Value == nil {
+				if err := e.emitReleaseAll(-1, ""); err != nil {
+					return false, err
+				}
 				fmt.Fprintln(&e.codeSB, "\tret")
 			} else {
 				retOperand, _, err := e.emitExpr(s.Value)
 				if err != nil {
+					return false, err
+				}
+				if e.enumRetSlot != "" {
+					if err := e.emitEnumCopy(e.enumRetSlot, retOperand, e.enumRetType); err != nil {
+						return false, err
+					}
+					if e.isTemporaryEnumExpr(s.Value) {
+						if err := e.emitEnumDrop(retOperand, e.enumRetType); err != nil {
+							return false, err
+						}
+					}
+					if err := e.emitReleaseAll(-1, ""); err != nil {
+						return false, err
+					}
+					fmt.Fprintln(&e.codeSB, "\tret")
+					return true, nil
+				}
+				exceptScope, exceptName := -1, ""
+				if ident, ok := s.Value.(*parser.IdentExpr); ok && e.isStructType(resolvedType(s.Value)) {
+					if _, scopeIndex, exists := e.findLocal(ident.Name); exists && e.isHeapStructExpr(s.Value) {
+						exceptScope, exceptName = scopeIndex, ident.Name
+					}
+				}
+				if e.isStructType(resolvedType(s.Value)) && !e.isHeapStructExpr(s.Value) {
+					retOperand, err = e.emitStructCopy(retOperand, resolvedType(s.Value))
+					if err != nil {
+						return false, err
+					}
+				}
+				if err := e.emitReleaseAll(exceptScope, exceptName); err != nil {
 					return false, err
 				}
 				if retOperand == "" {
@@ -628,9 +1268,20 @@ func (e *qbeEmitter) emitFunction(fn *parser.FunctionDecl) error {
 	e.loopIdx = 0
 	e.scIdx = 0
 	e.varIdx = 0
-	e.scopes = []map[string]localVar{make(map[string]localVar)}
+	e.scopes = []localScope{{vars: make(map[string]localVar)}}
+	e.enumMatchPtrs = make(map[*parser.EnumIsExpr]string)
+	e.enumRetType = ""
+	e.enumRetSlot = ""
+	if e.isEnumType(fn.ReturnType) {
+		e.enumRetSlot = "%.ret_enum"
+		e.enumRetType = fn.ReturnType
+		retType = ""
+	}
 
 	var qbeParams []string
+	if e.enumRetSlot != "" {
+		qbeParams = append(qbeParams, fmt.Sprintf("l %s", e.enumRetSlot))
+	}
 	for _, param := range fn.Params {
 		pType, err := qbeType(param.Type)
 		if err != nil {
@@ -655,7 +1306,25 @@ func (e *qbeEmitter) emitFunction(fn *parser.FunctionDecl) error {
 		pType, _ := qbeType(param.Type)
 		slot := fmt.Sprintf("%%.v%d", e.varIdx)
 		e.varIdx++
-		e.scopes[0][param.Name] = localVar{slot: slot, qbeType: pType}
+		if e.isEnumType(param.Type) {
+			layout := e.enumLayouts[param.Type]
+			fmt.Fprintf(&e.codeSB, "\t%s =l alloc8 %d\n", slot, layout.size)
+			if err := e.emitEnumCopy(slot, fmt.Sprintf("%%.p_%s", param.Name), param.Type); err != nil {
+				return err
+			}
+			e.scopes[0].vars[param.Name] = localVar{slot: slot, qbeType: "l", enumType: param.Type}
+			e.scopes[0].enumVars = append(e.scopes[0].enumVars, param.Name)
+			continue
+		}
+		structType := ""
+		if e.isStructType(param.Type) {
+			structType = param.Type
+		}
+		lv := localVar{slot: slot, qbeType: pType, structType: structType, refCounted: structType != ""}
+		e.scopes[0].vars[param.Name] = lv
+		if structType != "" {
+			e.scopes[0].structVars = append(e.scopes[0].structVars, param.Name)
+		}
 		if pType == "l" {
 			fmt.Fprintf(&e.codeSB, "\t%s =l alloc8 8\n", slot)
 			fmt.Fprintf(&e.codeSB, "\tstorel %%.p_%s, %s\n", param.Name, slot)
@@ -670,8 +1339,11 @@ func (e *qbeEmitter) emitFunction(fn *parser.FunctionDecl) error {
 		return err
 	}
 	if !terminated {
-		if retType != "" {
+		if fn.ReturnType != "" && fn.ReturnType != "void" {
 			return fmt.Errorf("internal error: non-void function %q was not terminated after semantic checking", fn.Name)
+		}
+		if err := e.emitReleaseAll(-1, ""); err != nil {
+			return err
 		}
 		e.codeSB.WriteString("\tret\n")
 	}
@@ -689,10 +1361,21 @@ func emitQBE(prog *parser.Program) ([]byte, error) {
 		return nil, err
 	}
 	e := &qbeEmitter{
-		fnSigs: make(map[string]fnSig), structs: make(map[string]*parser.StructDecl), layouts: layouts,
+		fnSigs: make(map[string]fnSig), structs: make(map[string]*parser.StructDecl),
+		enums: make(map[string]*parser.EnumDecl), variants: make(map[string]string),
+		layouts: layouts, enumLayouts: make(map[string]enumLayout), enumMatchPtrs: make(map[*parser.EnumIsExpr]string),
 	}
 	for _, decl := range prog.Structs {
 		e.structs[decl.Name] = decl
+	}
+	for _, decl := range prog.Enums {
+		e.enums[decl.Name] = decl
+		for _, variant := range decl.Variants {
+			e.variants[variant.Name] = decl.Name
+		}
+	}
+	if err := e.layoutEnums(); err != nil {
+		return nil, err
 	}
 
 	for _, ext := range prog.Externs {
@@ -723,6 +1406,7 @@ func emitQBE(prog *parser.Program) ([]byte, error) {
 		out.WriteString("\n")
 	}
 	out.WriteString(e.codeSB.String())
+	out.WriteString(e.spawnWrappers.String())
 	return []byte(out.String()), nil
 }
 
@@ -763,7 +1447,7 @@ func LinkAndExec(tmpDir, asmPath string) (int, error) {
 	if err := copyRuntimeShim(runtimePath); err != nil {
 		return -1, err
 	}
-	ccErr := exec.Command("cc", asmPath, runtimePath, "-o", binPath).Run()
+	ccErr := exec.Command("cc", "-pthread", asmPath, runtimePath, "-o", binPath).Run()
 	if ccErr != nil {
 		fmt.Printf("Compilation unsuccessful due to %s\n", ccErr)
 		return -1, ccErr
@@ -849,7 +1533,7 @@ func BuildBinary(prog *parser.Program, outputPath string) error {
 	if err != nil {
 		return err
 	}
-	output, err := exec.Command("cc", asmPath, runtimePath, "-o", absoluteOutput).CombinedOutput()
+	output, err := exec.Command("cc", "-pthread", asmPath, runtimePath, "-o", absoluteOutput).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("cc failed: %w: %s", err, strings.TrimSpace(string(output)))
 	}

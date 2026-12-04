@@ -91,6 +91,12 @@ func (p *Parser) parseProgram() (*Program, error) {
 				return nil, err
 			}
 			prog.Structs = append(prog.Structs, decl)
+		case token.KeywordEnum:
+			decl, err := p.parseEnumDecl()
+			if err != nil {
+				return nil, err
+			}
+			prog.Enums = append(prog.Enums, decl)
 		case token.KeywordExtern:
 			decl, err := p.parseExternDecl()
 			if err != nil {
@@ -109,6 +115,48 @@ func (p *Parser) parseProgram() (*Program, error) {
 		return nil, fmt.Errorf("empty program: expected at least one function")
 	}
 	return prog, nil
+}
+
+func (p *Parser) parseEnumDecl() (*EnumDecl, error) {
+	start, err := p.expect(token.KeywordEnum)
+	if err != nil {
+		return nil, err
+	}
+	name, err := p.expect(token.Ident)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := p.expect(token.LBrace); err != nil {
+		return nil, err
+	}
+	decl := &EnumDecl{NodePos: pos(start), Name: name.Literal}
+	for p.cur().Type != token.RBrace && p.cur().Type != token.TokenEOF {
+		variant, err := p.expect(token.Ident)
+		if err != nil {
+			return nil, err
+		}
+		item := EnumVariant{NodePos: pos(variant), Name: variant.Literal}
+		if p.cur().Type == token.LParen {
+			p.advance()
+			payload, err := p.expect(token.Ident)
+			if err != nil {
+				return nil, err
+			}
+			item.PayloadType = payload.Literal
+			if _, err := p.expect(token.RParen); err != nil {
+				return nil, err
+			}
+		}
+		decl.Variants = append(decl.Variants, item)
+		if p.cur().Type != token.Comma {
+			break
+		}
+		p.advance()
+	}
+	if _, err := p.expect(token.RBrace); err != nil {
+		return nil, err
+	}
+	return decl, nil
 }
 
 func (p *Parser) parseStructDecl() (*StructDecl, error) {
@@ -279,6 +327,17 @@ func (p *Parser) parseStmt() (Stmt, error) {
 		return p.parseForStmt()
 	case token.KeywordReturn:
 		return p.parseReturnStmt()
+	case token.KeywordSpawn:
+		p.advance()
+		expr, err := p.parseExpr(precLowest)
+		if err != nil {
+			return nil, err
+		}
+		call, ok := expr.(*CallExpr)
+		if !ok {
+			return nil, fmt.Errorf("line %d, col %d: spawn requires a function call", start.Line, start.Col)
+		}
+		return &SpawnStmt{NodePos: pos(start), Call: call}, nil
 	case token.Ident:
 		if p.peek().Type == token.OpDeclare {
 			return p.parseDeclareStmt()
@@ -332,6 +391,27 @@ func (p *Parser) parseIfStmt() (*IfStmt, error) {
 	if err != nil {
 		return nil, err
 	}
+	var pattern *EnumIsExpr
+	if p.cur().Type == token.KeywordIs {
+		isToken := p.advance()
+		variant, err := p.expect(token.Ident)
+		if err != nil {
+			return nil, err
+		}
+		pattern = &EnumIsExpr{NodePos: pos(isToken), Target: cond, Variant: variant.Literal}
+		if p.cur().Type == token.LParen {
+			p.advance()
+			binding, err := p.expect(token.Ident)
+			if err != nil {
+				return nil, err
+			}
+			pattern.Binding = binding.Literal
+			if _, err := p.expect(token.RParen); err != nil {
+				return nil, err
+			}
+		}
+		cond = pattern
+	}
 	then, err := p.parseBlock()
 	if err != nil {
 		return nil, err
@@ -352,7 +432,7 @@ func (p *Parser) parseIfStmt() (*IfStmt, error) {
 			}
 		}
 	}
-	return &IfStmt{NodePos: pos(start), Cond: cond, Then: then, Else: otherwise}, nil
+	return &IfStmt{NodePos: pos(start), Cond: cond, Pattern: pattern, Then: then, Else: otherwise}, nil
 }
 
 func (p *Parser) parseForStmt() (*ForStmt, error) {

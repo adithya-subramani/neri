@@ -65,7 +65,14 @@ func TestGoldenPrograms(t *testing.T) {
 			if gotExit != exitCode {
 				t.Errorf("exit code = %d, want %d", gotExit, exitCode)
 			}
-			if got, want := stdout.String(), expectedLines[1]; got != want {
+			gotLines := strings.Split(stdout.String(), "\n")
+			programLines := make([]string, 0, len(gotLines))
+			for _, line := range gotLines {
+				if !strings.HasPrefix(line, "[rt] ") {
+					programLines = append(programLines, line)
+				}
+			}
+			if got, want := strings.Join(programLines, "\n"), expectedLines[1]; got != want {
 				t.Errorf("stdout = %q, want %q", got, want)
 			}
 		})

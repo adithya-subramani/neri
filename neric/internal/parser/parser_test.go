@@ -38,3 +38,39 @@ func TestConditionalAndInfiniteForLoops(t *testing.T) {
 		t.Fatalf("infinite loop parsed as %#v", prog.Functions[0].Body[1])
 	}
 }
+
+func TestEnumDeclarationsAndIsPatterns(t *testing.T) {
+	prog, err := ParseCode(`enum Result { Ok(int), Err(str) }
+fn main() -> int {
+    result := Ok(4)
+    if result is Ok(value) {
+        return value
+    } else if result is Err(message) {
+        return 1
+    }
+    return 0
+}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(prog.Enums) != 1 || len(prog.Enums[0].Variants) != 2 {
+		t.Fatalf("parsed enums = %#v", prog.Enums)
+	}
+	if prog.Enums[0].Variants[0].PayloadType != "int" || prog.Enums[0].Variants[1].PayloadType != "str" {
+		t.Fatalf("parsed variants = %#v", prog.Enums[0].Variants)
+	}
+	ifStmt, ok := prog.Functions[0].Body[1].(*IfStmt)
+	if !ok || ifStmt.Pattern == nil || ifStmt.Pattern.Binding != "value" {
+		t.Fatalf("parsed if pattern = %#v", prog.Functions[0].Body[1])
+	}
+}
+
+func TestSpawnCallStatement(t *testing.T) {
+	prog, err := ParseCode("fn work() {}\nfn main() -> int { spawn work() return 0 }")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := prog.Functions[1].Body[0].(*SpawnStmt); !ok {
+		t.Fatalf("spawn statement type = %T", prog.Functions[1].Body[0])
+	}
+}

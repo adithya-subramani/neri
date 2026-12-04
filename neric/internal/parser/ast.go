@@ -10,6 +10,7 @@ type NodePos struct {
 type Program struct {
 	NodePos
 	Structs   []*StructDecl
+	Enums     []*EnumDecl
 	Externs   []*ExternDecl
 	Functions []*FunctionDecl
 }
@@ -24,6 +25,18 @@ type StructField struct {
 	NodePos
 	Name string
 	Type string
+}
+
+type EnumDecl struct {
+	NodePos
+	Name     string
+	Variants []EnumVariant
+}
+
+type EnumVariant struct {
+	NodePos
+	Name        string
+	PayloadType string
 }
 
 type Param struct {
@@ -74,9 +87,10 @@ func (*AssignStmt) stmtNode() {}
 
 type IfStmt struct {
 	NodePos
-	Cond Expr
-	Then []Stmt
-	Else []Stmt
+	Cond    Expr
+	Pattern *EnumIsExpr
+	Then    []Stmt
+	Else    []Stmt
 }
 
 func (*IfStmt) stmtNode() {}
@@ -102,6 +116,13 @@ type ExprStmt struct {
 }
 
 func (*ExprStmt) stmtNode() {}
+
+type SpawnStmt struct {
+	NodePos
+	Call *CallExpr
+}
+
+func (*SpawnStmt) stmtNode() {}
 
 type Expr interface {
 	exprNode()
@@ -190,3 +211,15 @@ type StructLiteralField struct {
 	Name  string
 	Value Expr
 }
+
+type EnumIsExpr struct {
+	NodePos
+	Target       Expr
+	Variant      string
+	Binding      string
+	EnumType     string
+	PayloadType  string
+	ResolvedType string
+}
+
+func (*EnumIsExpr) exprNode() {}
