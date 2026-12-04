@@ -23,9 +23,11 @@ const (
 	KeywordIn     TokenType = "in"
 	KeywordReturn TokenType = "return"
 
-	KeywordAnd TokenType = "and"
-	KeywordOr  TokenType = "or"
-	KeywordNot TokenType = "not"
+	KeywordAnd   TokenType = "and"
+	KeywordOr    TokenType = "or"
+	KeywordNot   TokenType = "not"
+	KeywordTrue  TokenType = "true"
+	KeywordFalse TokenType = "false"
 
 	KeywordIs     TokenType = "is"
 	KeywordSpawn  TokenType = "spawn"
@@ -45,21 +47,25 @@ const (
 	Comma    TokenType = ","
 	Ellipsis TokenType = "..."
 	Colon    TokenType = ":"
+	Dot      TokenType = "."
 	Arrow    TokenType = "->"
 
-	OpAdd      TokenType = "+"
-	OpSub      TokenType = "-"
-	OpMul      TokenType = "*"
-	OpDiv      TokenType = "/"
-	OpMod      TokenType = "%"
-	OpAssign   TokenType = "="
-	OpDeclare  TokenType = ":="
-	OpEqual    TokenType = "=="
-	OpNotEqual TokenType = "!="
-	OpLT       TokenType = "<"
-	OpLTE      TokenType = "<="
-	OpGT       TokenType = ">"
-	OpGTE      TokenType = ">="
+	OpAdd       TokenType = "+"
+	OpSub       TokenType = "-"
+	OpMul       TokenType = "*"
+	OpDiv       TokenType = "/"
+	OpMod       TokenType = "%"
+	OpAssign    TokenType = "="
+	OpDeclare   TokenType = ":="
+	OpAddAssign TokenType = "+="
+	OpSubAssign TokenType = "-="
+	OpMulAssign TokenType = "*="
+	OpEqual     TokenType = "=="
+	OpNotEqual  TokenType = "!="
+	OpLT        TokenType = "<"
+	OpLTE       TokenType = "<="
+	OpGT        TokenType = ">"
+	OpGTE       TokenType = ">="
 
 	// Special Sentinel
 	TokenEOF     TokenType = "eof"
@@ -79,6 +85,8 @@ var keywords = map[string]TokenType{
 	"and":    KeywordAnd,
 	"or":     KeywordOr,
 	"not":    KeywordNot,
+	"true":   KeywordTrue,
+	"false":  KeywordFalse,
 	"is":     KeywordIs,
 	"spawn":  KeywordSpawn,
 	"extern": KeywordExtern,

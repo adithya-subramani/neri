@@ -77,9 +77,19 @@ func (l *Lexer) NextToken() Token {
 	case '}':
 		tok = Token{Type: RBrace, Literal: "}", Line: startLine, Col: startCol}
 	case '+':
-		tok = Token{Type: OpAdd, Literal: "+", Line: startLine, Col: startCol}
+		if l.peekChar() == '=' {
+			l.readChar()
+			tok = Token{Type: OpAddAssign, Literal: "+=", Line: startLine, Col: startCol}
+		} else {
+			tok = Token{Type: OpAdd, Literal: "+", Line: startLine, Col: startCol}
+		}
 	case '*':
-		tok = Token{Type: OpMul, Literal: "*", Line: startLine, Col: startCol}
+		if l.peekChar() == '=' {
+			l.readChar()
+			tok = Token{Type: OpMulAssign, Literal: "*=", Line: startLine, Col: startCol}
+		} else {
+			tok = Token{Type: OpMul, Literal: "*", Line: startLine, Col: startCol}
+		}
 	case '/':
 		tok = Token{Type: OpDiv, Literal: "/", Line: startLine, Col: startCol}
 	case '%':
@@ -88,6 +98,9 @@ func (l *Lexer) NextToken() Token {
 		if l.peekChar() == '>' {
 			l.readChar()
 			tok = Token{Type: Arrow, Literal: "->", Line: startLine, Col: startCol}
+		} else if l.peekChar() == '=' {
+			l.readChar()
+			tok = Token{Type: OpSubAssign, Literal: "-=", Line: startLine, Col: startCol}
 		} else {
 			tok = Token{Type: OpSub, Literal: "-", Line: startLine, Col: startCol}
 		}
@@ -140,7 +153,7 @@ func (l *Lexer) NextToken() Token {
 			l.readChar()
 			tok = Token{Type: Ellipsis, Literal: "...", Line: startLine, Col: startCol}
 		} else {
-			tok = Token{Type: TokenIllegal, Literal: ".", Line: startLine, Col: startCol}
+			tok = Token{Type: Dot, Literal: ".", Line: startLine, Col: startCol}
 		}
 	case 0:
 		tok = Token{Type: TokenEOF, Literal: "", Line: startLine, Col: startCol}
@@ -171,6 +184,15 @@ func (l *Lexer) readIdentifier() string {
 func (l *Lexer) readNumber() (string, TokenType) {
 	start := l.pos
 	tokType := LiteralInt
+	if l.ch == '0' && (l.peekChar() == 'x' || l.peekChar() == 'X' || l.peekChar() == 'b' || l.peekChar() == 'B') {
+		l.readChar()
+		base := l.ch
+		l.readChar()
+		for isDigit(l.ch) || (base == 'x' || base == 'X') && isHexDigit(l.ch) {
+			l.readChar()
+		}
+		return l.input[start:l.pos], tokType
+	}
 	for isDigit(l.ch) {
 		l.readChar()
 	}
@@ -225,6 +247,10 @@ func isLetter(ch byte) bool {
 
 func isDigit(ch byte) bool {
 	return ch >= '0' && ch <= '9'
+}
+
+func isHexDigit(ch byte) bool {
+	return isDigit(ch) || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')
 }
 
 func TokenizeAll(src string) []Token {
