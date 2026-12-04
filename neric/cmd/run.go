@@ -1,17 +1,18 @@
 package cmd
 
 import (
-	"os"
 	"fmt"
+	"neric/internal/parser"
 	"neric/util"
-	"neric/internal/lexer"
-	"strings"
+	"os"
 	"path/filepath"
+	"strings"
+
 	"github.com/spf13/cobra"
 )
 
 var runCmd = &cobra.Command{
-	Use: "run <file-name>",
+	Use:   "run <file-name>",
 	Short: "Compiles and runs a neri file",
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
@@ -19,34 +20,31 @@ var runCmd = &cobra.Command{
 
 		// Check if file is a .nr file
 		if !strings.EqualFold(filepath.Ext(filePath), ".nr") {
-			return fmt.Errorf("Invalid file %q: expected a .nr file", filePath)
+			return fmt.Errorf("invalid file %q: expected a .nr file", filePath)
 		}
 
-		// Cjeck if the compiler is able to read the file
+		// Check if the compiler is able to read the file
 		data, err := os.ReadFile(filePath)
-		if (err!=nil) {
-			return fmt.Errorf("Could not read %q: %w", filePath, err)
+		if err != nil {
+			return fmt.Errorf("could not read %q: %w", filePath, err)
 		}
-		
-		// Print something
+
 		fmt.Printf("[neric] Loaded %s (%d bytes)\n", filePath, len(data))
 
-		// TO-DO: QBE stuff
-		ret, err := util.ExecBin();
-
-		if (err!=nil){
-			return fmt.Errorf("Could not create temp folder")
+		// Parse source into AST
+		prog, err := parser.ParseCode(string(data))
+		if err != nil {
+			return fmt.Errorf("parse error in %q: %w", filePath, err)
 		}
 
-		fmt.Printf("[neric] SUCCESS retcode %d for neri file %s \n", ret, filePath)
-
-		tokens := token.TokenizeAll(string(data))
-
-		for _, t := range tokens {
-			fmt.Printf("%+v\n", t)
+		// Compile AST via QBE + cc and execute binary
+		ret, err := util.ExecBin(prog)
+		if err != nil {
+			return fmt.Errorf("compilation/execution failed: %w", err)
 		}
 
-		return nil;
+		fmt.Printf("[neric] SUCCESS retcode %d for neri file %s\n", ret, filePath)
+		return nil
 	},
 }
 
