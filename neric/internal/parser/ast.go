@@ -3,12 +3,20 @@ package parser
 import token "neric/internal/lexer"
 
 type Program struct {
+	Externs   []*ExternDecl
 	Functions []*FunctionDecl
 }
 
 type Param struct {
 	Name string
 	Type string
+}
+
+type ExternDecl struct {
+	Name       string
+	Params     []Param
+	IsVariadic bool
+	ReturnType string
 }
 
 type FunctionDecl struct {
@@ -40,7 +48,7 @@ func (*AssignStmt) stmtNode() {}
 type IfStmt struct {
 	Cond Expr
 	Then []Stmt
-	Else []Stmt // nil if there is no else branch
+	Else []Stmt
 }
 
 func (*IfStmt) stmtNode() {}
@@ -66,6 +74,12 @@ type IntLit struct {
 }
 
 func (*IntLit) exprNode() {}
+
+type StringLit struct {
+	Value string
+}
+
+func (*StringLit) exprNode() {}
 
 type IdentExpr struct {
 	Name string

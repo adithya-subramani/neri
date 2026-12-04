@@ -134,6 +134,14 @@ func (l *Lexer) NextToken() Token {
 		} else {
 			tok = Token{Type: OpGT, Literal: ">", Line: startLine, Col: startCol}
 		}
+	case '.':
+		if l.peekChar() == '.' && l.pos+2 < len(l.input) && l.input[l.pos+2] == '.' {
+			l.readChar()
+			l.readChar()
+			tok = Token{Type: Ellipsis, Literal: "...", Line: startLine, Col: startCol}
+		} else {
+			tok = Token{Type: TokenIllegal, Literal: ".", Line: startLine, Col: startCol}
+		}
 	case 0:
 		tok = Token{Type: TokenEOF, Literal: "", Line: startLine, Col: startCol}
 	default:
@@ -178,16 +186,37 @@ func (l *Lexer) readNumber() (string, TokenType) {
 
 func (l *Lexer) readString() (string, bool) {
 	l.readChar() // skip opening '"'
-	start := l.pos
+	var out []byte
 	for l.ch != '"' && l.ch != 0 {
+		if l.ch == '\\' {
+			l.readChar()
+			switch l.ch {
+			case 'n':
+				out = append(out, '\n')
+			case 't':
+				out = append(out, '\t')
+			case 'r':
+				out = append(out, '\r')
+			case '\\':
+				out = append(out, '\\')
+			case '"':
+				out = append(out, '"')
+			case 0:
+				return string(out), false
+			default:
+				out = append(out, '\\', l.ch)
+			}
+			l.readChar()
+			continue
+		}
+		out = append(out, l.ch)
 		l.readChar()
 	}
 	if l.ch == 0 {
-		return l.input[start:l.pos], false
+		return string(out), false
 	}
-	lit := l.input[start:l.pos]
-	l.readChar()
-	return lit, true
+	l.readChar() // skip closing '"'
+	return string(out), true
 }
 
 func isLetter(ch byte) bool {

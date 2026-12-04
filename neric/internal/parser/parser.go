@@ -93,6 +93,14 @@ func (p *Parser) parseProgram() (*Program, error) {
 			return nil, fmt.Errorf("line %d, col %d: illegal token %q",
 				tok.Line, tok.Col, tok.Literal)
 		}
+		if p.cur().Type == token.KeywordExtern {
+			ext, err := p.parseExternDecl()
+			if err != nil {
+				return nil, err
+			}
+			prog.Externs = append(prog.Externs, ext)
+			continue
+		}
 		fn, err := p.parseFunction()
 		if err != nil {
 			return nil, err
@@ -103,6 +111,41 @@ func (p *Parser) parseProgram() (*Program, error) {
 		return nil, fmt.Errorf("empty program: expected at least one function")
 	}
 	return prog, nil
+}
+
+func (p *Parser) parseExternDecl() (*ExternDecl, error) {
+	if _, err := p.expect(token.KeywordExtern); err != nil {
+		return nil, err
+	}
+	if _, err := p.expect(token.KeywordFn); err != nil {
+		return nil, err
+	}
+
+	nameTok, err := p.expect(token.Ident)
+	if err != nil {
+		return nil, err
+	}
+
+	params, isVariadic, err := p.parseParamList(true)
+	if err != nil {
+		return nil, err
+	}
+
+	if _, err := p.expect(token.Arrow); err != nil {
+		return nil, err
+	}
+
+	retTypeTok, err := p.expect(token.Ident)
+	if err != nil {
+		return nil, err
+	}
+
+	return &ExternDecl{
+		Name:       nameTok.Literal,
+		Params:     params,
+		IsVariadic: isVariadic,
+		ReturnType: retTypeTok.Literal,
+	}, nil
 }
 
 func (p *Parser) parseFunction() (*FunctionDecl, error) {
@@ -123,7 +166,7 @@ func (p *Parser) parseFunction() (*FunctionDecl, error) {
 	}
 	fn.Name = nameTok.Literal
 
-	params, err := p.parseParamList()
+	params, _, err := p.parseParamList(false)
 	if err != nil {
 		return nil, err
 	}
@@ -168,28 +211,36 @@ func (p *Parser) parseBlock() ([]Stmt, error) {
 	return stmts, nil
 }
 
-func (p *Parser) parseParamList() ([]Param, error) {
+func (p *Parser) parseParamList(allowVariadic bool) ([]Param, bool, error) {
 	if _, err := p.expect(token.LParen); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	var params []Param
+	isVariadic := false
+
 	if p.cur().Type == token.RParen {
 		p.advance()
-		return params, nil
+		return params, false, nil
 	}
 
 	for {
+		if allowVariadic && p.cur().Type == token.Ellipsis {
+			p.advance()
+			isVariadic = true
+			break
+		}
+
 		nameTok, err := p.expect(token.Ident)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if _, err := p.expect(token.Colon); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		typeTok, err := p.expect(token.Ident)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		params = append(params, Param{Name: nameTok.Literal, Type: typeTok.Literal})
 
@@ -201,9 +252,9 @@ func (p *Parser) parseParamList() ([]Param, error) {
 	}
 
 	if _, err := p.expect(token.RParen); err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return params, nil
+	return params, isVariadic, nil
 }
 
 func (p *Parser) parseStmt() (Stmt, error) {
@@ -349,6 +400,10 @@ func (p *Parser) parsePrefix() (Expr, error) {
 				tok.Line, tok.Col, tok.Literal, err)
 		}
 		return &IntLit{Value: val}, nil
+
+	case token.LiteralString:
+		p.advance()
+		return &StringLit{Value: tok.Literal}, nil
 
 	case token.Ident:
 		p.advance()

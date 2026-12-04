@@ -1,5 +1,9 @@
+extern fn printf(fmt: str, ...) -> int
+
 pub fn main() -> int {
-    return fib(10)
+    res := fib(20)
+    printf("fib(20) = %d\n", res)
+    return 0
 }
 
 fn fib(n: int) -> int {

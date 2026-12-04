@@ -11,12 +11,25 @@ import (
 	"strings"
 )
 
+type fnSig struct {
+	params     []parser.Param
+	isVariadic bool
+	returnType string
+}
+
+type localVar struct {
+	slot    string
+	qbeType string // "w" for int, "l" for str
+}
+
 type qbeEmitter struct {
-	sb       strings.Builder
+	dataSB   strings.Builder
+	codeSB   strings.Builder
 	tempIdx  int
 	labelIdx int
-	locals   map[string]string
-	fnSigs   map[string]*parser.FunctionDecl
+	strIdx   int
+	locals   map[string]localVar
+	fnSigs   map[string]fnSig
 }
 
 func (e *qbeEmitter) nextTemp() string {
@@ -31,82 +44,117 @@ func (e *qbeEmitter) nextLabel(prefix string) string {
 	return name
 }
 
+func (e *qbeEmitter) internString(val string) string {
+	sym := fmt.Sprintf("$.str_%d", e.strIdx)
+	e.strIdx++
+
+	// Emit null-terminated byte array in QBE data section
+	var bytesList []string
+	for i := 0; i < len(val); i++ {
+		bytesList = append(bytesList, fmt.Sprintf("b %d", val[i]))
+	}
+	bytesList = append(bytesList, "b 0")
+
+	fmt.Fprintf(&e.dataSB, "data %s = { %s }\n", sym, strings.Join(bytesList, ", "))
+	return sym
+}
+
 func qbeType(neriType string) (string, error) {
 	switch neriType {
 	case "int", "Int":
 		return "w", nil
+	case "str", "Str":
+		return "l", nil
 	default:
 		return "", fmt.Errorf("unsupported type %q", neriType)
 	}
 }
 
-func (e *qbeEmitter) emitExpr(expr parser.Expr) (string, error) {
+func (e *qbeEmitter) emitExpr(expr parser.Expr) (string, string, error) {
 	switch node := expr.(type) {
 	case *parser.IntLit:
-		return fmt.Sprintf("%d", node.Value), nil
+		return fmt.Sprintf("%d", node.Value), "w", nil
+
+	case *parser.StringLit:
+		sym := e.internString(node.Value)
+		return sym, "l", nil
 
 	case *parser.IdentExpr:
-		slot, ok := e.locals[node.Name]
+		lv, ok := e.locals[node.Name]
 		if !ok {
-			return "", fmt.Errorf("undefined variable %q", node.Name)
+			return "", "", fmt.Errorf("undefined variable %q", node.Name)
 		}
 		tmp := e.nextTemp()
-		fmt.Fprintf(&e.sb, "\t%s =w loadw %s\n", tmp, slot)
-		return tmp, nil
+		loadOp := "loadw"
+		if lv.qbeType == "l" {
+			loadOp = "loadl"
+		}
+		fmt.Fprintf(&e.codeSB, "\t%s =%s %s %s\n", tmp, lv.qbeType, loadOp, lv.slot)
+		return tmp, lv.qbeType, nil
 
 	case *parser.CallExpr:
 		sig, ok := e.fnSigs[node.Callee]
 		if !ok {
-			return "", fmt.Errorf("call to undefined function %q", node.Callee)
+			return "", "", fmt.Errorf("call to undefined function %q", node.Callee)
 		}
-		if len(node.Args) != len(sig.Params) {
-			return "", fmt.Errorf("function %q expects %d arguments, got %d",
-				node.Callee, len(sig.Params), len(node.Args))
+		if !sig.isVariadic && len(node.Args) != len(sig.params) {
+			return "", "", fmt.Errorf("function %q expects %d arguments, got %d",
+				node.Callee, len(sig.params), len(node.Args))
+		}
+		if sig.isVariadic && len(node.Args) < len(sig.params) {
+			return "", "", fmt.Errorf("variadic function %q expects at least %d arguments, got %d",
+				node.Callee, len(sig.params), len(node.Args))
 		}
 
 		var qbeArgs []string
 		for i, argExpr := range node.Args {
-			argVal, err := e.emitExpr(argExpr)
-			if err != nil {
-				return "", err
+			if sig.isVariadic && i == len(sig.params) {
+				qbeArgs = append(qbeArgs, "...")
 			}
-			argType, err := qbeType(sig.Params[i].Type)
+			argVal, inferredType, err := e.emitExpr(argExpr)
 			if err != nil {
-				return "", err
+				return "", "", err
+			}
+			argType := inferredType
+			if i < len(sig.params) {
+				argType, err = qbeType(sig.params[i].Type)
+				if err != nil {
+					return "", "", err
+				}
 			}
 			qbeArgs = append(qbeArgs, fmt.Sprintf("%s %s", argType, argVal))
 		}
 
-		retType, err := qbeType(sig.ReturnType)
+		retType, err := qbeType(sig.returnType)
 		if err != nil {
-			return "", err
+			return "", "", err
 		}
 
 		tmp := e.nextTemp()
-		fmt.Fprintf(&e.sb, "\t%s =%s call $%s(%s)\n",
+		fmt.Fprintf(&e.codeSB, "\t%s =%s call $%s(%s)\n",
 			tmp, retType, node.Callee, strings.Join(qbeArgs, ", "))
-		return tmp, nil
+		return tmp, retType, nil
 
 	case *parser.UnaryExpr:
-		rhs, err := e.emitExpr(node.Right)
+		rhs, _, err := e.emitExpr(node.Right)
 		if err != nil {
-			return "", err
+			return "", "", err
 		}
 		if node.Op == token.OpSub {
 			tmp := e.nextTemp()
-			fmt.Fprintf(&e.sb, "\t%s =w sub 0, %s\n", tmp, rhs)
-			return tmp, nil
+			fmt.Fprintf(&e.codeSB, "\t%s =w sub 0, %s\n", tmp, rhs)
+			return tmp, "w", nil
 		}
-		return "", fmt.Errorf("unsupported unary operator %q", node.Op)
+		return "", "", fmt.Errorf("unsupported unary operator %q", node.Op)
 
 	case *parser.BinaryExpr:
-		lhs, err := e.emitExpr(node.Left)
+		lhs, _, err := e.emitExpr(node.Left)
 		if err != nil {
-			return "", err
+			return "", "", err
 		}
-		rhs, err := e.emitExpr(node.Right)
+		rhs, _, err := e.emitExpr(node.Right)
 		if err != nil {
-			return "", err
+			return "", "", err
 		}
 
 		var qbeOp string
@@ -134,19 +182,18 @@ func (e *qbeEmitter) emitExpr(expr parser.Expr) (string, error) {
 		case token.OpGTE:
 			qbeOp = "csgew"
 		default:
-			return "", fmt.Errorf("unsupported binary operator %q", node.Op)
+			return "", "", fmt.Errorf("unsupported binary operator %q", node.Op)
 		}
 
 		tmp := e.nextTemp()
-		fmt.Fprintf(&e.sb, "\t%s =w %s %s, %s\n", tmp, qbeOp, lhs, rhs)
-		return tmp, nil
+		fmt.Fprintf(&e.codeSB, "\t%s =w %s %s, %s\n", tmp, qbeOp, lhs, rhs)
+		return tmp, "w", nil
 
 	default:
-		return "", fmt.Errorf("unknown expression node %T", expr)
+		return "", "", fmt.Errorf("unknown expression node %T", expr)
 	}
 }
 
-// emitBlock emits a slice of statements and reports whether control terminated via ret.
 func (e *qbeEmitter) emitBlock(fnName string, stmts []parser.Stmt) (bool, error) {
 	for _, stmt := range stmts {
 		switch s := stmt.(type) {
@@ -154,28 +201,37 @@ func (e *qbeEmitter) emitBlock(fnName string, stmts []parser.Stmt) (bool, error)
 			if _, exists := e.locals[s.Name]; exists {
 				return false, fmt.Errorf("variable %q redeclared in function %q", s.Name, fnName)
 			}
-			val, err := e.emitExpr(s.Value)
+			val, valType, err := e.emitExpr(s.Value)
 			if err != nil {
 				return false, err
 			}
 			slot := fmt.Sprintf("%%.v_%s", s.Name)
-			e.locals[s.Name] = slot
-			fmt.Fprintf(&e.sb, "\t%s =l alloc4 4\n", slot)
-			fmt.Fprintf(&e.sb, "\tstorew %s, %s\n", val, slot)
+			e.locals[s.Name] = localVar{slot: slot, qbeType: valType}
+			if valType == "l" {
+				fmt.Fprintf(&e.codeSB, "\t%s =l alloc8 8\n", slot)
+				fmt.Fprintf(&e.codeSB, "\tstorel %s, %s\n", val, slot)
+			} else {
+				fmt.Fprintf(&e.codeSB, "\t%s =l alloc4 4\n", slot)
+				fmt.Fprintf(&e.codeSB, "\tstorew %s, %s\n", val, slot)
+			}
 
 		case *parser.AssignStmt:
-			slot, exists := e.locals[s.Name]
+			lv, exists := e.locals[s.Name]
 			if !exists {
 				return false, fmt.Errorf("assignment to undefined variable %q in function %q", s.Name, fnName)
 			}
-			val, err := e.emitExpr(s.Value)
+			val, _, err := e.emitExpr(s.Value)
 			if err != nil {
 				return false, err
 			}
-			fmt.Fprintf(&e.sb, "\tstorew %s, %s\n", val, slot)
+			if lv.qbeType == "l" {
+				fmt.Fprintf(&e.codeSB, "\tstorel %s, %s\n", val, lv.slot)
+			} else {
+				fmt.Fprintf(&e.codeSB, "\tstorew %s, %s\n", val, lv.slot)
+			}
 
 		case *parser.IfStmt:
-			condVal, err := e.emitExpr(s.Cond)
+			condVal, _, err := e.emitExpr(s.Cond)
 			if err != nil {
 				return false, err
 			}
@@ -184,57 +240,56 @@ func (e *qbeEmitter) emitBlock(fnName string, stmts []parser.Stmt) (bool, error)
 			mergeLbl := e.nextLabel("merge")
 
 			if len(s.Else) == 0 {
-				fmt.Fprintf(&e.sb, "\tjnz %s, %s, %s\n", condVal, thenLbl, mergeLbl)
-				fmt.Fprintf(&e.sb, "%s\n", thenLbl)
+				fmt.Fprintf(&e.codeSB, "\tjnz %s, %s, %s\n", condVal, thenLbl, mergeLbl)
+				fmt.Fprintf(&e.codeSB, "%s\n", thenLbl)
 				thenRet, err := e.emitBlock(fnName, s.Then)
 				if err != nil {
 					return false, err
 				}
 				if !thenRet {
-					fmt.Fprintf(&e.sb, "\tjmp %s\n", mergeLbl)
+					fmt.Fprintf(&e.codeSB, "\tjmp %s\n", mergeLbl)
 				}
-				fmt.Fprintf(&e.sb, "%s\n", mergeLbl)
+				fmt.Fprintf(&e.codeSB, "%s\n", mergeLbl)
 			} else {
 				elseLbl := e.nextLabel("else")
-				fmt.Fprintf(&e.sb, "\tjnz %s, %s, %s\n", condVal, thenLbl, elseLbl)
+				fmt.Fprintf(&e.codeSB, "\tjnz %s, %s, %s\n", condVal, thenLbl, elseLbl)
 
-				fmt.Fprintf(&e.sb, "%s\n", thenLbl)
+				fmt.Fprintf(&e.codeSB, "%s\n", thenLbl)
 				thenRet, err := e.emitBlock(fnName, s.Then)
 				if err != nil {
 					return false, err
 				}
 				if !thenRet {
-					fmt.Fprintf(&e.sb, "\tjmp %s\n", mergeLbl)
+					fmt.Fprintf(&e.codeSB, "\tjmp %s\n", mergeLbl)
 				}
 
-				fmt.Fprintf(&e.sb, "%s\n", elseLbl)
+				fmt.Fprintf(&e.codeSB, "%s\n", elseLbl)
 				elseRet, err := e.emitBlock(fnName, s.Else)
 				if err != nil {
 					return false, err
 				}
 				if !elseRet {
-					fmt.Fprintf(&e.sb, "\tjmp %s\n", mergeLbl)
+					fmt.Fprintf(&e.codeSB, "\tjmp %s\n", mergeLbl)
 				}
 
-				// Only emit @merge if at least one branch can fall through to it
 				if !thenRet || !elseRet {
-					fmt.Fprintf(&e.sb, "%s\n", mergeLbl)
+					fmt.Fprintf(&e.codeSB, "%s\n", mergeLbl)
 				} else {
 					return true, nil
 				}
 			}
 
 		case *parser.ExprStmt:
-			if _, err := e.emitExpr(s.Expr); err != nil {
+			if _, _, err := e.emitExpr(s.Expr); err != nil {
 				return false, err
 			}
 
 		case *parser.ReturnStmt:
-			retOperand, err := e.emitExpr(s.Value)
+			retOperand, _, err := e.emitExpr(s.Value)
 			if err != nil {
 				return false, err
 			}
-			fmt.Fprintf(&e.sb, "\tret %s\n", retOperand)
+			fmt.Fprintf(&e.codeSB, "\tret %s\n", retOperand)
 			return true, nil
 
 		default:
@@ -253,7 +308,7 @@ func (e *qbeEmitter) emitFunction(fn *parser.FunctionDecl) error {
 
 	e.tempIdx = 0
 	e.labelIdx = 0
-	e.locals = make(map[string]string)
+	e.locals = make(map[string]localVar)
 
 	var qbeParams []string
 	for _, param := range fn.Params {
@@ -269,17 +324,23 @@ func (e *qbeEmitter) emitFunction(fn *parser.FunctionDecl) error {
 		exportPrefix = "export "
 	}
 
-	fmt.Fprintf(&e.sb, "%sfunction %s $%s(%s) {\n@start\n",
+	fmt.Fprintf(&e.codeSB, "%sfunction %s $%s(%s) {\n@start\n",
 		exportPrefix, retType, fn.Name, strings.Join(qbeParams, ", "))
 
 	for _, param := range fn.Params {
 		if _, exists := e.locals[param.Name]; exists {
 			return fmt.Errorf("duplicate parameter %q in function %q", param.Name, fn.Name)
 		}
+		pType, _ := qbeType(param.Type)
 		slot := fmt.Sprintf("%%.v_%s", param.Name)
-		e.locals[param.Name] = slot
-		fmt.Fprintf(&e.sb, "\t%s =l alloc4 4\n", slot)
-		fmt.Fprintf(&e.sb, "\tstorew %%.p_%s, %s\n", param.Name, slot)
+		e.locals[param.Name] = localVar{slot: slot, qbeType: pType}
+		if pType == "l" {
+			fmt.Fprintf(&e.codeSB, "\t%s =l alloc8 8\n", slot)
+			fmt.Fprintf(&e.codeSB, "\tstorel %%.p_%s, %s\n", param.Name, slot)
+		} else {
+			fmt.Fprintf(&e.codeSB, "\t%s =l alloc4 4\n", slot)
+			fmt.Fprintf(&e.codeSB, "\tstorew %%.p_%s, %s\n", param.Name, slot)
+		}
 	}
 
 	terminated, err := e.emitBlock(fn.Name, fn.Body)
@@ -290,13 +351,24 @@ func (e *qbeEmitter) emitFunction(fn *parser.FunctionDecl) error {
 		return fmt.Errorf("function %q missing return statement on all paths", fn.Name)
 	}
 
-	e.sb.WriteString("}\n\n")
+	e.codeSB.WriteString("}\n\n")
 	return nil
 }
 
 func emitQBE(prog *parser.Program) ([]byte, error) {
 	e := &qbeEmitter{
-		fnSigs: make(map[string]*parser.FunctionDecl),
+		fnSigs: make(map[string]fnSig),
+	}
+
+	for _, ext := range prog.Externs {
+		if _, dup := e.fnSigs[ext.Name]; dup {
+			return nil, fmt.Errorf("duplicate function/extern definition %q", ext.Name)
+		}
+		e.fnSigs[ext.Name] = fnSig{
+			params:     ext.Params,
+			isVariadic: ext.IsVariadic,
+			returnType: ext.ReturnType,
+		}
 	}
 
 	hasMain := false
@@ -304,7 +376,11 @@ func emitQBE(prog *parser.Program) ([]byte, error) {
 		if _, dup := e.fnSigs[fn.Name]; dup {
 			return nil, fmt.Errorf("duplicate function definition %q", fn.Name)
 		}
-		e.fnSigs[fn.Name] = fn
+		e.fnSigs[fn.Name] = fnSig{
+			params:     fn.Params,
+			isVariadic: false,
+			returnType: fn.ReturnType,
+		}
 		if fn.Name == "main" {
 			hasMain = true
 		}
@@ -320,7 +396,13 @@ func emitQBE(prog *parser.Program) ([]byte, error) {
 		}
 	}
 
-	return []byte(e.sb.String()), nil
+	var out strings.Builder
+	if e.dataSB.Len() > 0 {
+		out.WriteString(e.dataSB.String())
+		out.WriteString("\n")
+	}
+	out.WriteString(e.codeSB.String())
+	return []byte(out.String()), nil
 }
 
 func CreateTempDir() (string, error) {
@@ -357,7 +439,10 @@ func LinkAndExec(tmpDir, asmPath string) (int, error) {
 		fmt.Printf("Compilation unsuccessful due to %s\n", ccErr)
 		return -1, ccErr
 	}
-	err := exec.Command(binPath).Run()
+	cmd := exec.Command(binPath)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	err := cmd.Run()
 	if err == nil {
 		return 0, nil
 	}
