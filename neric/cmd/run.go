@@ -4,6 +4,7 @@ import (
 	"os"
 	"fmt"
 	"neric/util"
+	"neric/internal/lexer"
 	"strings"
 	"path/filepath"
 	"github.com/spf13/cobra"
@@ -38,7 +39,12 @@ var runCmd = &cobra.Command{
 		}
 
 		fmt.Printf("[neric] SUCCESS retcode %d for neri file %s \n", ret, filePath)
-		
+
+		tokens := token.TokenizeAll(string(data))
+
+		for _, t := range tokens {
+			fmt.Printf("%+v\n", t)
+		}
 
 		return nil;
 	},
