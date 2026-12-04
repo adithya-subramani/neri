@@ -1,0 +1,85 @@
+{
+  "scopeName": "source.neri",
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#strings" },
+    { "include": "#function-declarations" },
+    { "include": "#struct-declarations" },
+    { "include": "#keywords" },
+    { "include": "#constants" },
+    { "include": "#types" },
+    { "include": "#function-calls" },
+    { "include": "#properties" },
+    { "include": "#numbers" },
+    { "include": "#operators" },
+    { "include": "#punctuation" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.double-slash.neri",
+          "match": "//.*$"
+        }
+      ]
+    },
+    "strings": {
+      "name": "string.quoted.double.neri",
+      "begin": "\"",
+      "end": "\"",
+      "patterns": [
+        {
+          "name": "constant.character.escape.neri",
+          "match": "\\\\(?:[\\\\\"ntr]|.)"
+        }
+      ]
+    },
+    "function-declarations": {
+      "name": "meta.function.neri",
+      "match": "\\b(fn)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+      "captures": {
+        "1": { "name": "keyword.declaration.function.neri" },
+        "2": { "name": "entity.name.function.neri" }
+      }
+    },
+    "struct-declarations": {
+      "match": "\\b(struct)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+      "captures": {
+        "1": { "name": "keyword.declaration.struct.neri" },
+        "2": { "name": "entity.name.type.struct.neri" }
+      }
+    },
+    "keywords": {
+      "name": "keyword.control.neri",
+      "match": "\\b(?:fn|struct|enum|pub|if|else|for|in|return|and|or|not|is|spawn|extern)\\b"
+    },
+    "constants": {
+      "name": "constant.language.boolean.neri",
+      "match": "\\b(?:true|false)\\b"
+    },
+    "types": {
+      "name": "storage.type.neri",
+      "match": "\\b(?:int|bool|str|void)\\b"
+    },
+    "function-calls": {
+      "name": "entity.name.function.call.neri",
+      "match": "\\b[A-Za-z_][A-Za-z0-9_]*(?=\\s*\\()"
+    },
+    "properties": {
+      "name": "variable.other.property.neri",
+      "match": "(?<=\\.)[A-Za-z_][A-Za-z0-9_]*"
+    },
+    "numbers": {
+      "name": "constant.numeric.neri",
+      "match": "\\b[0-9]+(?:\\.[0-9]+)?\\b"
+    },
+    "operators": {
+      "name": "keyword.operator.neri",
+      "match": "(?:->|:=|\\+=|-=|\\*=|==|!=|<=|>=|[+*/%<>=-])"
+    },
+    "punctuation": {
+      "name": "punctuation.separator.neri",
+      "match": "[,.:]"
+    }
+  }
+}

@@ -1,0 +1,38 @@
+{
+  "name": "neri-language",
+  "displayName": "Neri Language",
+  "description": "Syntax highlighting and editing support for Neri source files.",
+  "version": "0.1.0",
+  "publisher": "neri-language",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "activationEvents": [
+    "onLanguage:neri"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "neri",
+        "aliases": [
+          "Neri",
+          "neri"
+        ],
+        "extensions": [
+          ".nr"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "neri",
+        "scopeName": "source.neri",
+        "path": "./syntaxes/neri.tmLanguage.json"
+      }
+    ]
+  }
+}
