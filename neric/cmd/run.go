@@ -2,11 +2,7 @@ package cmd
 
 import (
 	"fmt"
-	"neric/internal/parser"
 	"neric/util"
-	"os"
-	"path/filepath"
-	"strings"
 
 	"github.com/spf13/cobra"
 )
@@ -18,24 +14,11 @@ var runCmd = &cobra.Command{
 	RunE: func(cmd *cobra.Command, args []string) error {
 		filePath := args[0]
 
-		// Check if file is a .nr file
-		if !strings.EqualFold(filepath.Ext(filePath), ".nr") {
-			return fmt.Errorf("invalid file %q: expected a .nr file", filePath)
-		}
-
-		// Check if the compiler is able to read the file
-		data, err := os.ReadFile(filePath)
+		prog, data, err := loadProgramSource(filePath)
 		if err != nil {
-			return fmt.Errorf("could not read %q: %w", filePath, err)
+			return err
 		}
-
 		fmt.Printf("[neric] Loaded %s (%d bytes)\n", filePath, len(data))
-
-		// Parse source into AST
-		prog, err := parser.ParseCode(string(data))
-		if err != nil {
-			return fmt.Errorf("parse error in %q: %w", filePath, err)
-		}
 
 		// Compile AST via QBE + cc and execute binary
 		ret, err := util.ExecBin(prog)

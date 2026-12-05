@@ -14,21 +14,26 @@ import (
 )
 
 func loadProgram(path string) (*parser.Program, error) {
+	prog, _, err := loadProgramSource(path)
+	return prog, err
+}
+
+func loadProgramSource(path string) (*parser.Program, []byte, error) {
 	if !strings.EqualFold(filepath.Ext(path), ".nr") {
-		return nil, fmt.Errorf("invalid file %q: expected a .nr file", path)
+		return nil, nil, fmt.Errorf("invalid file %q: expected a .nr file", path)
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return nil, fmt.Errorf("could not read %q: %w", path, err)
+		return nil, nil, fmt.Errorf("could not read %q: %w", path, err)
 	}
 	prog, err := parser.ParseCode(string(data))
 	if err != nil {
-		return nil, fmt.Errorf("parse error in %q: %w", path, err)
+		return nil, nil, fmt.Errorf("parse error in %q: %w", path, err)
 	}
 	if err := sema.Check(prog, path); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return prog, nil
+	return prog, data, nil
 }
 
 var buildOutput string

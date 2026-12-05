@@ -22,6 +22,31 @@ The lexer also recognizes `true` and `false` as boolean literals. Being
 recognized by the lexer does not necessarily mean a token is supported in every
 parser or runtime context.
 
+## Long-term goals and anti-goals
+
+The design keeps achievable features in scope while separating v1 commitments
+from longer-term research. Goals such as fast generic compilation, static
+analysis to reduce CoW refcount operations, preventing blocking C calls from
+starving fiber workers, compile-time execution, and cycle-free reference
+counting remain possible future work, not v1 requirements.
+
+Neri does not promise guarantees that conflict with general computation or
+unconstrained native interop:
+
+- No universal compile-time proof that arbitrary programs terminate, avoid
+  running out of memory, or never index out of bounds. The compiler can prove
+  such properties in restricted cases; runtime checks and explicit constraints
+  are appropriate where static proof is unavailable.
+- No combination of unrestricted shared mutation, data-race freedom, and zero
+  synchronization cost. Shared mutation requires a discipline or synchronization.
+- No runtime reflection of erased values without retaining or generating
+  metadata.
+- No zero-copy interpretation of arbitrary serialized bytes as native values
+  without validation or a constrained wire-compatible representation.
+- No whole-program memory-safety guarantee across arbitrary unchecked C
+  pointers or inline assembly. C interop remains available, but unsafe native
+  operations are outside the language's safety guarantees.
+
 ## Current language support
 
 The compiler supports `int`, `bool`, and `str`; typed function arguments and
